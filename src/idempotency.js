@@ -85,6 +85,32 @@ export class Idempotency {
   }
 
   /**
+   * Canonical bytes of a parsed request body for the request fingerprint: object keys sorted
+   * recursively so `{"a":1,"b":2}` and `{"b":2,"a":1}` are the same request, raw bodies (Buffer or
+   * string from a custom parser) hashed as their own bytes rather than `JSON.stringify`'s view of
+   * them.
+   * @param {unknown} body
+   * @returns {string|Buffer}
+   */
+  static canonical(body) {
+    if (Buffer.isBuffer(body)) return body;
+    if (typeof body === 'string') return body;
+    return JSON.stringify(Idempotency.#sorted(body ?? null));
+  }
+
+  /** @param {unknown} value @returns {unknown} */
+  static #sorted(value) {
+    if (Array.isArray(value)) return value.map((v) => Idempotency.#sorted(v));
+    if (value && typeof value === 'object') {
+      /** @type {Record<string, unknown>} */
+      const out = {};
+      for (const key of Object.keys(value).sort()) out[key] = Idempotency.#sorted(/** @type {Record<string, unknown>} */ (value)[key]);
+      return out;
+    }
+    return value;
+  }
+
+  /**
    * @param {import('fastify').FastifyRequest} request @param {import('fastify').FastifyReply} reply
    * @returns {boolean} true when this hook answered the request (replay or refusal)
    */
@@ -101,7 +127,7 @@ export class Idempotency {
       reply.code(400).send({ error: { code: 'INVALID_IDEMPOTENCY_KEY', message: 'Idempotency-Key must be 8-255 characters of A-Z a-z 0-9 . _ : -' } });
       return true;
     }
-    const hash = createHash('sha256').update(`${request.method} ${request.url}\n${JSON.stringify(body ?? null)}`).digest('hex');
+    const hash = createHash('sha256').update(`${request.method} ${request.url}\n`).update(Idempotency.canonical(body)).digest('hex');
     const now = this.now();
     let row = /** @type {any} */ (this.stmt.get.get(keyId, header));
     if (row && (row.created_at < now - this.ttlMs || (row.state === 'running' && row.created_at < now - Idempotency.STALE_MS))) {
@@ -115,6 +141,9 @@ export class Idempotency {
         return false;
       }
       row = /** @type {any} */ (this.stmt.get.get(keyId, header));
+      // Lost the insert race and the winner already finished and was purged (or expired) between
+      // our two statements: nothing to compare against, let this request run as a first call.
+      if (!row) return false;
     }
     if (row.request_hash !== hash) {
       reply.code(409).send({ error: { code: 'IDEMPOTENCY_MISMATCH', message: 'this Idempotency-Key was used for a different request' } });

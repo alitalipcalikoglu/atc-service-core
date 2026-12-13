@@ -111,3 +111,38 @@ test('Ids: one format, per-kind pattern', () => {
   assert.match(id, /^usr_[0-9a-z]{8}[0-9a-f]{16}$/);
   assert.throws(() => Ids.create('User'), /prefix/);
 });
+
+test('Idempotency: the request fingerprint is key-order independent', async () => {
+  const { a, count } = await app();
+  const first = await post(a, '/things', { a: 1, b: { d: 2, c: 3 } }, { 'idempotency-key': 'order-canon-1' });
+  assert.equal(first.statusCode, 201);
+  const second = await post(a, '/things', { b: { c: 3, d: 2 }, a: 1 }, { 'idempotency-key': 'order-canon-1' });
+  assert.equal(second.statusCode, 201, 'same request, different key order → replay, not IDEMPOTENCY_MISMATCH');
+  assert.equal(second.headers[Idempotency.REPLAYED], 'true');
+  assert.equal(count(), 1);
+  const other = await post(a, '/things', { a: 2, b: { c: 3, d: 2 } }, { 'idempotency-key': 'order-canon-1' });
+  assert.equal(other.statusCode, 409);
+});
+
+test('Idempotency.canonical: Buffer and string bodies hash their own bytes', () => {
+  assert.deepEqual(Idempotency.canonical(Buffer.from('raw')), Buffer.from('raw'));
+  assert.equal(Idempotency.canonical('raw'), 'raw');
+  assert.equal(Idempotency.canonical({ b: [{ z: 1, y: 2 }], a: null }), '{"a":null,"b":[{"y":2,"z":1}]}');
+  assert.equal(Idempotency.canonical(undefined), 'null');
+});
+
+test('Idempotency: losing the insert race to a row that is already gone runs the request as a first call', async () => {
+  // Our INSERT reports 0 changes (another process won) but by the time we re-read, the winner's
+  // row has been purged/expired — previously `row.request_hash` threw a TypeError (500).
+  const b = Fastify();
+  b.decorateRequest('apiKey', null);
+  b.addHook('onRequest', async (r) => { /** @type {any} */ (r).apiKey = { id: 'shop' }; });
+  const inst = Idempotency.register(b, { raw: new DatabaseSync(':memory:') });
+  /** @type {any} */ (inst).stmt.start = { run: () => ({ changes: 0 }) };
+  let n = 0;
+  b.post('/things', { config: { idempotent: true } }, async (_r, reply) => reply.code(201).send({ n: ++n }));
+  await b.ready();
+  const res = await b.inject({ method: 'POST', url: '/things', payload: { x: 1 }, headers: { 'idempotency-key': 'lost-race-01' } });
+  assert.equal(res.statusCode, 201);
+  assert.equal(n, 1);
+});

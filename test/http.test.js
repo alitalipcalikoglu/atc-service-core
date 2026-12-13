@@ -72,3 +72,33 @@ test('isRetryableStatus: 408/425/429/5xx retryable, other 4xx not', () => {
   assert.equal(HttpCaller.isRetryableStatus(404), false);
   assert.equal(HttpCaller.isRetryableStatus(401), false);
 });
+
+test('send: a slow-drip body that never idles still trips the total deadline', async (t) => {
+  const { port, close } = await withServer((req, res) => {
+    res.writeHead(200);
+    const timer = setInterval(() => res.write('.'), 50);
+    req.on('close', () => clearInterval(timer));
+  });
+  t.after(close);
+  const started = Date.now();
+  await assert.rejects(HttpCaller.send(target(port), 'GET', {}, '', 400), (/** @type {CallError} */ err) => {
+    assert.equal(err.code, 'TIMEOUT');
+    assert.equal(err.retryable, true);
+    return true;
+  });
+  assert.ok(Date.now() - started < 2_000, 'deadline fired, not the per-chunk idle timer');
+});
+
+test('send: once the snippet cap is reached the response is destroyed, not drained to the end', async (t) => {
+  let ended = false;
+  const { port, close } = await withServer((req, res) => {
+    res.writeHead(200);
+    res.write('x'.repeat(HttpCaller.MAX_RESPONSE + 10));
+    setTimeout(() => { ended = true; res.end(); }, 1_500).unref();
+  });
+  t.after(close);
+  const out = await HttpCaller.send(target(port), 'GET', {}, '', 5_000);
+  assert.equal(out.httpStatus, 200);
+  assert.equal(out.response.length, HttpCaller.MAX_RESPONSE);
+  assert.equal(ended, false, 'resolved before the server finished the body');
+});

@@ -42,6 +42,7 @@ export class EnvReader {
     if (raw === '') return fallback;
     if (!/^-?\d+$/.test(raw)) throw new ConfigError(`${name} must be an integer, got "${raw}"`);
     const n = Number(raw);
+    if (!Number.isSafeInteger(n)) throw new ConfigError(`${name} must be an integer within ±2^53, got "${raw}"`);
     if (range.min !== undefined && n < range.min) throw new ConfigError(`${name} must be >= ${range.min}`);
     if (range.max !== undefined && n > range.max) throw new ConfigError(`${name} must be <= ${range.max}`);
     return n;
@@ -62,12 +63,14 @@ export class EnvReader {
   /**
    * Comma-separated list, trimmed, empty entries dropped. Covers every service's `csv`/`list`
    * helper: default fallback is the empty string (an unset var yields `[]`), same as every service
-   * that calls this with no fallback argument today.
+   * that calls this with no fallback argument today. An empty or whitespace-only value counts as
+   * unset and takes the fallback, the same rule `optional()`/`integer()` apply.
    * @param {string} name
    * @param {string} [fallback]
    */
   list(name, fallback = '') {
-    const raw = this.env[name] === undefined ? fallback : this.env[name];
+    const own = this.optional(name);
+    const raw = own === '' ? fallback : own;
     return (raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   }
 }
@@ -101,6 +104,9 @@ export function parseApiKeys(raw, envName, { roles, scopePattern, scopeValidate,
     const expiry = /@(\d{4}-\d{2}-\d{2})$/.exec(rawEntry);
     const entry = expiry ? rawEntry.slice(0, expiry.index) : rawEntry;
     const expires = expiry ? Date.parse(`${expiry[1]}T23:59:59.999Z`) : null;
+    // `Date.parse` rolls an impossible day over (2024-02-31 → March 2): a typo in an expiry would
+    // silently extend the key, so the day is checked against the calendar.
+    if (expiry && expires !== null && !Number.isNaN(expires) && new Date(expires).toISOString().slice(0, 10) !== expiry[1]) throw new ConfigError(`${envName} entry "${entry.slice(0, 8)}…" has an invalid expiry date`);
     if (expiry && Number.isNaN(expires)) throw new ConfigError(`${envName} entry "${entry.slice(0, 8)}…" has an invalid expiry date`);
     // Roleless mode splits on the first ":" only, so a secret may itself contain a colon
     // (auth/media/notify's real, consistent parsing today); role/scope mode splits on every ":"

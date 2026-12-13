@@ -93,7 +93,14 @@ export class Database {
     this.raw = Database.#openWithRetry(path);
     /** Path of the pre-migration snapshot taken during this open, if any. @type {string|null} */
     this.lastBackupPath = null;
-    this.#migrate(opts.backupDir);
+    try {
+      this.#migrate(opts.backupDir);
+    } catch (err) {
+      // A failed migration must not leave the connection (and its file locks) open behind an
+      // exception the caller cannot reach the instance from.
+      try { this.raw.close(); } catch { /* already closed */ }
+      throw err;
+    }
   }
 
   /**
@@ -230,6 +237,9 @@ export class Database {
    * calling this again while already inside one throws rather than silently opening a second
    * `BEGIN`; check {@link inTransaction} first if a method needs to work both standalone and inside
    * a caller's already-open transaction (see `EventStore`-style outbox inserts in `atc-auth`/`atc-console`).
+   * `fn` must be synchronous: an async function returns a Promise before any of its awaits run, so
+   * the transaction would be committed with none of its work inside — that case throws (after
+   * rolling back) instead of silently committing nothing.
    * @template T
    * @param {() => T} fn
    * @returns {T}
@@ -240,6 +250,10 @@ export class Database {
     this.#inTransaction = true;
     try {
       const out = fn();
+      if (out instanceof Promise) {
+        out.catch(() => {});
+        throw new TypeError('Database.transaction: fn must be synchronous — an async fn would be committed before its awaits run');
+      }
       this.raw.exec('COMMIT');
       return out;
     } catch (err) {

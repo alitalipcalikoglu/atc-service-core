@@ -89,3 +89,21 @@ test('parseTarget: TARGET_ALLOW_HTTP/TARGET_ALLOW_PRIVATE/TARGET_ALLOWED_HOSTS',
   assert.deepEqual(parseTarget(new EnvReader({ TARGET_ALLOW_HTTP: 'true', TARGET_ALLOW_PRIVATE: 'true', TARGET_ALLOWED_HOSTS: 'Internal.test' })), { allowHttp: true, allowPrivate: true, allowedHosts: ['internal.test'] }, 'hosts lower-cased');
   assert.throws(() => parseTarget(new EnvReader({ TARGET_ALLOW_PRIVATE: 'true' })), ConfigError, 'allowPrivate requires at least one allowed host');
 });
+
+test('EnvReader.list: an empty or whitespace-only value counts as unset and takes the fallback (same rule as optional/integer)', () => {
+  assert.deepEqual(new EnvReader({ L: '' }).list('L', 'x,y'), ['x', 'y']);
+  assert.deepEqual(new EnvReader({ L: '   ' }).list('L', 'x,y'), ['x', 'y']);
+  assert.deepEqual(new EnvReader({ L: 'a' }).list('L', 'x,y'), ['a']);
+});
+
+test('EnvReader.integer: rejects values beyond Number.MAX_SAFE_INTEGER', () => {
+  assert.throws(() => new EnvReader({ N: '9007199254740993' }).integer('N', 1), ConfigError);
+  assert.equal(new EnvReader({ N: '9007199254740991' }).integer('N', 1), Number.MAX_SAFE_INTEGER);
+});
+
+test('parseApiKeys: an expiry day that does not exist in its month is rejected, not rolled over', () => {
+  const secret = 's'.repeat(32);
+  assert.throws(() => parseApiKeys(`k:${secret}@2024-02-31`, 'KEYS'), /invalid expiry date/);
+  assert.throws(() => parseApiKeys(`k:${secret}@2024-13-01`, 'KEYS'), /invalid expiry date/);
+  assert.equal(parseApiKeys(`k:${secret}@2024-02-29`, 'KEYS')[0].expires, Date.parse('2024-02-29T23:59:59.999Z'));
+});

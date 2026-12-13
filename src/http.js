@@ -49,6 +49,16 @@ export class HttpCaller {
   static send(target, method, headers, body, timeoutMs, label = 'target') {
     const client = target.url.protocol === 'https:' ? https : http;
     return new Promise((resolve, reject) => {
+      let settled = false;
+      /** @type {NodeJS.Timeout|undefined} */
+      let deadline;
+      /** @param {(v: any) => void} fn @param {any} value */
+      const settle = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        fn(value);
+      };
       const req = client.request(target.url, {
         method,
         headers,
@@ -61,18 +71,35 @@ export class HttpCaller {
         /** @type {Buffer[]} */
         const chunks = [];
         let size = 0;
-        res.on('data', (c) => {
-          if (size < HttpCaller.MAX_RESPONSE) { chunks.push(c); size += c.length; }
-        });
-        res.on('end', () => {
+        const finish = () => {
           const snippet = Buffer.concat(chunks).toString('utf8', 0, HttpCaller.MAX_RESPONSE).replace(/\s+/g, ' ').trim();
-          if (status >= 200 && status < 300) return resolve({ httpStatus: status, response: snippet });
-          reject(new CallError(`${label} responded ${status}${snippet ? `: ${snippet.slice(0, 200)}` : ''}`, { httpStatus: status, response: snippet, retryable: HttpCaller.isRetryableStatus(status) }));
+          if (status >= 200 && status < 300) return settle(resolve, { httpStatus: status, response: snippet });
+          settle(reject, new CallError(`${label} responded ${status}${snippet ? `: ${snippet.slice(0, 200)}` : ''}`, { httpStatus: status, response: snippet, retryable: HttpCaller.isRetryableStatus(status) }));
+        };
+        res.on('data', (c) => {
+          if (settled) return;
+          chunks.push(c);
+          size += c.length;
+          // The snippet is capped; once it is full the rest of the body is not read at all — the
+          // response is destroyed so a multi-gigabyte body cannot hold the slot open.
+          if (size >= HttpCaller.MAX_RESPONSE) {
+            finish();
+            res.destroy();
+          }
         });
-        res.on('error', (err) => reject(new CallError(`response error: ${err.message}`, { retryable: true })));
+        res.on('end', finish);
+        res.on('error', (err) => settle(reject, new CallError(`response error: ${err.message}`, { retryable: true })));
       });
-      req.on('timeout', () => req.destroy(new CallError(`${label} timed out after ${timeoutMs}ms`, { retryable: true, code: 'TIMEOUT' })));
-      req.on('error', (err) => reject(err instanceof CallError ? err : new CallError(`request error: ${err.message}`, { retryable: true, code: /** @type {{ code?: string }} */ (err).code })));
+      const timedOut = () => {
+        const err = new CallError(`${label} timed out after ${timeoutMs}ms`, { retryable: true, code: 'TIMEOUT' });
+        settle(reject, err);
+        req.destroy(err);
+      };
+      // `timeout` on the request is socket-idle only: a peer that drips one byte per second never
+      // trips it. The deadline below bounds the whole exchange (connect, headers and body).
+      deadline = setTimeout(timedOut, timeoutMs);
+      req.on('timeout', timedOut);
+      req.on('error', (err) => settle(reject, err instanceof CallError ? err : new CallError(`request error: ${err.message}`, { retryable: true, code: /** @type {{ code?: string }} */ (err).code })));
       req.end(body);
     });
   }

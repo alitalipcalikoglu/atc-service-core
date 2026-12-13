@@ -226,3 +226,28 @@ test('Database: inTransaction reflects the connection state, and nested transact
   assert.equal(db.inTransaction, false, 'cleared after a rolled-back transaction too');
   db.close();
 });
+
+test('Database: a migration that throws closes the connection before the error propagates', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'core-db-'));
+  const file = join(dir, 'bad.sqlite');
+  class Bad extends Database {
+    static MIGRATIONS = ['NOT VALID SQL ;;;'];
+  }
+  assert.throws(() => new Bad(file));
+  // A second open of the same file must not be blocked by a lingering connection from the failed one.
+  const again = new DatabaseSync(file);
+  again.exec('PRAGMA user_version');
+  again.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('Database.transaction: an async fn is rejected (rolled back) instead of committing before its awaits run', () => {
+  class Plain extends Database {
+    static MIGRATIONS = ['CREATE TABLE t (v INTEGER)'];
+  }
+  const db = new Plain(':memory:');
+  assert.throws(() => db.transaction(async () => { db.raw.exec('INSERT INTO t VALUES (1)'); }), /must be synchronous/);
+  assert.equal(db.inTransaction, false);
+  assert.equal(/** @type {{ n: number }} */ (db.raw.prepare('SELECT count(*) AS n FROM t').get()).n, 0, 'the synchronous prefix was rolled back');
+  db.close();
+});
