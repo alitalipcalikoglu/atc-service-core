@@ -180,8 +180,9 @@ export function registerProbes(app, checkReadiness, { cacheMs = 10_000, extra } 
   app.get('/ready', { logLevel: 'warn' }, async (_request, reply) => {
     const ready = await readiness();
     if (!ready.ok) {
+      // The real cause goes to the log only: /ready needs no credentials, so the body must not name hosts, ports or drivers.
       app.log.warn({ error: ready.error }, 'readiness check failed');
-      return reply.code(503).send({ status: 'unavailable', error: ready.error });
+      return reply.code(503).send({ status: 'unavailable', error: 'a dependency is not ready' });
     }
     return { status: 'ok', ...extra?.() };
   });

@@ -92,11 +92,27 @@ export class ApiKeyAuth {
     ];
   }
 
+  /** The one role scheme every service's API keys use (`id:secret:role`). */
+  static ROLES = /** @type {const} */ (['read', 'write', 'readwrite', 'admin']);
+
+  /**
+   * Which roles satisfy which capability: `read` reads, `write` writes, `readwrite` does both,
+   * `admin` does everything including operator actions. The default `grants` of {@link require}.
+   * A service with an extra capability (webhook-out's `publish`) extends this table.
+   */
+  static GRANTS = /** @type {Record<string, readonly string[]>} */ ({
+    read: ['read', 'readwrite', 'admin'],
+    write: ['write', 'readwrite', 'admin'],
+    readwrite: ['readwrite', 'admin'],
+    admin: ['admin'],
+  });
+
   /**
    * Route-level role guard. `grants` maps a required capability to the roles that satisfy it;
-   * default is the simple rule every service but webhook-out uses (`need` itself, or `readwrite`).
-   * webhook-out's lattice (`write` also satisfies `publish`) is reproduced by passing its own
-   * `grants` table — it is service policy, not something core hardcodes.
+   * default is {@link GRANTS}. A service with its own capability (webhook-out's `publish`, which
+   * `write` also satisfies) passes an extended table — it is service policy, not something core
+   * hardcodes. Register the returned hook as `preValidation`, so a key without the role gets 403
+   * before the body is validated (a wrong key with a broken body is a permission problem first).
    * @param {string} need
    * @param {object} opts
    * @param {(request: import('fastify').FastifyRequest) => string|undefined} opts.roleOf How to
@@ -104,8 +120,9 @@ export class ApiKeyAuth {
    * @param {(need: string) => Error} opts.makeError Thrown when the role does not satisfy `need`.
    * @param {Record<string, readonly string[]>} [opts.grants]
    */
-  static require(need, { roleOf, makeError, grants }) {
-    const satisfies = grants ? grants[need] : [need, 'readwrite'];
+  static require(need, { roleOf, makeError, grants = ApiKeyAuth.GRANTS }) {
+    const satisfies = grants[need];
+    if (!satisfies) throw new Error(`ApiKeyAuth.require(): no grants for capability "${need}"`);
     /** @param {import('fastify').FastifyRequest} request */
     return async (request) => {
       const role = roleOf(request);

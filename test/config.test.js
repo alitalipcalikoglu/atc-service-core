@@ -107,3 +107,22 @@ test('parseApiKeys: an expiry day that does not exist in its month is rejected, 
   assert.throws(() => parseApiKeys(`k:${secret}@2024-13-01`, 'KEYS'), /invalid expiry date/);
   assert.equal(parseApiKeys(`k:${secret}@2024-02-29`, 'KEYS')[0].expires, Date.parse('2024-02-29T23:59:59.999Z'));
 });
+
+test('EnvReader.port: 1..65535; 0 only with ALLOW_EPHEMERAL_PORT=true', () => {
+  assert.equal(new EnvReader({ PORT: '3000' }).port('PORT', 1), 3000);
+  assert.equal(new EnvReader({}).port('PORT', 3900), 3900);
+  assert.throws(() => new EnvReader({ PORT: '0' }).port('PORT', 1), (e) => e instanceof ConfigError && /ALLOW_EPHEMERAL_PORT/.test(e.message));
+  assert.equal(new EnvReader({ PORT: '0', ALLOW_EPHEMERAL_PORT: 'true' }).port('PORT', 1), 0);
+  assert.throws(() => new EnvReader({ PORT: '70000' }).port('PORT', 1), ConfigError);
+});
+
+test('EnvReader.url: https only, http with ALLOW_INSECURE_URLS=true, no credentials, trailing slash dropped', () => {
+  assert.equal(new EnvReader({ U: 'https://media.example.com/' }).url('U'), 'https://media.example.com');
+  assert.equal(new EnvReader({}).url('U'), '');
+  assert.throws(() => new EnvReader({}).url('U', { required: true }), /U is required/);
+  assert.throws(() => new EnvReader({ U: 'http://127.0.0.1:3003' }).url('U'), (e) => e instanceof ConfigError && /ALLOW_INSECURE_URLS/.test(e.message));
+  assert.equal(new EnvReader({ U: 'http://127.0.0.1:3003', ALLOW_INSECURE_URLS: 'true' }).url('U'), 'http://127.0.0.1:3003');
+  assert.throws(() => new EnvReader({ U: 'ftp://x' , ALLOW_INSECURE_URLS: 'true' }).url('U'), ConfigError);
+  assert.throws(() => new EnvReader({ U: 'not a url' }).url('U'), /absolute URL/);
+  assert.throws(() => new EnvReader({ U: 'https://user:pw@h' }).url('U'), /credentials/);
+});

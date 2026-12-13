@@ -78,7 +78,7 @@ test('registerProbes: /health always ok; /ready 503 with error until the check p
 
   const notReady = await app.inject({ method: 'GET', url: '/ready' });
   assert.equal(notReady.statusCode, 503);
-  assert.deepEqual(notReady.json(), { status: 'unavailable', error: 'db down' });
+  assert.deepEqual(notReady.json(), { status: 'unavailable', error: 'a dependency is not ready' }, 'the cause stays in the log: /ready is public');
 
   healthy = true;
   const stillCached = await app.inject({ method: 'GET', url: '/ready' });
