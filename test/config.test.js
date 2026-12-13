@@ -82,6 +82,8 @@ test('parseAudit: both-or-neither AUDIT_URL/AUDIT_API_KEY', () => {
   assert.throws(() => parseAudit(new EnvReader({ AUDIT_URL: 'not-a-url', AUDIT_API_KEY: 'k'.repeat(32) })), ConfigError);
   assert.throws(() => parseAudit(new EnvReader({ AUDIT_URL: 'https://a.test', AUDIT_API_KEY: 'short' })), ConfigError);
   assert.deepEqual(parseAudit(new EnvReader({ AUDIT_URL: 'https://a.test///', AUDIT_API_KEY: 'k'.repeat(32) })), { url: 'https://a.test', apiKey: 'k'.repeat(32) }, 'trailing slashes stripped');
+  assert.throws(() => parseAudit(new EnvReader({ AUDIT_URL: 'http://a.test', AUDIT_API_KEY: 'k'.repeat(32) })), /ALLOW_INSECURE_URLS/, 'http needs the local-install exception');
+  assert.equal(parseAudit(new EnvReader({ AUDIT_URL: 'http://127.0.0.1:3006', AUDIT_API_KEY: 'k'.repeat(32), ALLOW_INSECURE_URLS: 'true' }))?.url, 'http://127.0.0.1:3006');
 });
 
 test('parseTarget: TARGET_ALLOW_HTTP/TARGET_ALLOW_PRIVATE/TARGET_ALLOWED_HOSTS', () => {

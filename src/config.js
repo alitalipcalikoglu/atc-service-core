@@ -186,11 +186,11 @@ export function parseApiKeys(raw, envName, { roles, scopePattern, scopeValidate,
  * @returns {{ url: string, apiKey: string }|null}
  */
 export function parseAudit(r) {
-  const url = r.optional('AUDIT_URL').replace(/\/+$/, '');
+  // `https:` only, `http:` with ALLOW_INSECURE_URLS=true (see EnvReader#url).
+  const url = r.url('AUDIT_URL');
   const apiKey = r.optional('AUDIT_API_KEY');
   if (!url && !apiKey) return null;
   if (!url || !apiKey) throw new ConfigError('AUDIT_URL and AUDIT_API_KEY must be set together');
-  if (!/^https?:\/\/[^\s]+$/.test(url)) throw new ConfigError('AUDIT_URL must be an absolute http(s) URL');
   if (apiKey.length < 32) throw new ConfigError('AUDIT_API_KEY must be at least 32 characters');
   return { url, apiKey };
 }
