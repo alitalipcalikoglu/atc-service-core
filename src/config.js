@@ -82,6 +82,45 @@ export class EnvReader {
   }
 
   /**
+   * One of a fixed set of words (`LOG_LEVEL`, a mode switch). Case-sensitive, like the rest of the
+   * reader; the error lists every allowed value.
+   * @template {string} T
+   * @param {string} name
+   * @param {readonly T[]} values
+   * @param {T} fallback
+   * @returns {T}
+   */
+  enum(name, values, fallback) {
+    const raw = this.optional(name);
+    if (raw === '') return fallback;
+    if (!values.includes(/** @type {T} */ (raw))) throw new ConfigError(`${name} must be one of ${values.join(', ')}, got "${raw}"`);
+    return /** @type {T} */ (raw);
+  }
+
+  /**
+   * A duration in milliseconds. Accepts a plain integer (milliseconds, the form every `*_MS` variable
+   * has always taken) or an integer with a unit: `ms`, `s`, `m`, `h`, `d` (`30s`, `5m`, `12h`, `7d`).
+   * `min`/`max` are milliseconds.
+   * @param {string} name
+   * @param {number} fallback Milliseconds.
+   * @param {{ min?: number, max?: number }} [range]
+   */
+  duration(name, fallback, range = {}) {
+    const raw = this.optional(name);
+    if (raw === '') return fallback;
+    const m = /^(\d+)(ms|s|m|h|d)?$/.exec(raw);
+    if (!m) throw new ConfigError(`${name} must be a duration such as 1500, 30s, 5m, 12h or 7d, got "${raw}"`);
+    const ms = Number(m[1]) * EnvReader.UNIT_MS[/** @type {keyof typeof EnvReader.UNIT_MS} */ (m[2] ?? 'ms')];
+    if (!Number.isSafeInteger(ms)) throw new ConfigError(`${name} is too large, got "${raw}"`);
+    if (range.min !== undefined && ms < range.min) throw new ConfigError(`${name} must be >= ${range.min} ms`);
+    if (range.max !== undefined && ms > range.max) throw new ConfigError(`${name} must be <= ${range.max} ms`);
+    return ms;
+  }
+
+  /** Milliseconds per duration unit. */
+  static UNIT_MS = Object.freeze({ ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 });
+
+  /**
    * @param {string} name
    * @param {boolean} fallback
    */

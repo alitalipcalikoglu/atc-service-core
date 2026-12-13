@@ -88,7 +88,20 @@ test('install: unhandledRejection triggers the same shutdown sequence', async ()
     Lifecycle.install({ forceExitMs: 5000, log, steps: [ () => console.log('CLEANED_UP') ] });
     Promise.reject(new Error('async boom'));
   `);
-  assert.equal(code, 0);
+  assert.equal(code, 1, 'the process failed: the cleanup steps run, the exit code says so');
   assert.ok(stdout.includes('"unhandled rejection"'));
   assert.ok(stdout.includes('CLEANED_UP'));
+});
+
+test('install: a rejection while a shutdown is already running exits 1 at once instead of being swallowed', async () => {
+  const { code, stdout } = await run(`
+    ${LOG}
+    Lifecycle.install({ forceExitMs: 5000, log, steps: [
+      async () => { Promise.reject(new Error('late')); await new Promise((r) => setTimeout(r, 500)); console.log('SHOULD_NOT_FINISH'); },
+    ] });
+    process.kill(process.pid, 'SIGTERM');
+  `);
+  assert.equal(code, 1);
+  assert.ok(stdout.includes('"failure during shutdown, exiting"'), stdout);
+  assert.ok(!stdout.includes('SHOULD_NOT_FINISH'));
 });

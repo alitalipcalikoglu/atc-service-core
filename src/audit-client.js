@@ -22,6 +22,8 @@ import { Ids } from './ids.js';
  *   ids already marked (a crash-and-retry can call it, or attempt to, more than once).
  * @property {() => void} [purge] Delete old sent rows per whatever retention window the caller
  *   configured; called once per flush tick. Optional — omit to keep every sent row forever.
+ * @property {() => number} [count] Number of not-yet-sent rows, for `pendingCount()`. Optional — without
+ *   it `pendingCount()` reports at most one batch's worth (what `pending(batchSize)` returns).
  */
 
 /**
@@ -40,8 +42,13 @@ import { Ids } from './ids.js';
  *   because it needs to happen inside a transaction this client has no part of.
  *
  * Either mode: dropped with a log line, not retried forever, when the target rejects a batch
- * outright (4xx other than 429) or the in-memory buffer is full; with no target configured every
- * call is a no-op.
+ * outright (3xx, or 4xx other than 429) or the in-memory buffer is full; with no target configured
+ * every call is a no-op.
+ *
+ * Shutdown: `drain({ timeoutMs })` keeps retrying with backoff until nothing is pending or the budget
+ * is spent, then `close()` stops the timer and makes exactly one request per batch still pending, no
+ * backoff, so it finishes inside any PM2 `kill_timeout`. The service's `forceExitMs` must leave room
+ * for the drain budget; see the core README, "Shutdown order".
  */
 export class AuditClient {
   static MAX_BUFFER = 5_000;
@@ -119,16 +126,69 @@ export class AuditClient {
   /**
    * Send everything pending, batch by batch — from the outbox table in outbox mode, from the
    * in-memory buffer otherwise. A batch that keeps failing stays for the next flush, in either mode.
+   * A concurrent flush (the timer firing while one runs) returns at once.
    */
   async flush() {
+    return this.#flushAll({});
+  }
+
+  /** Events not yet delivered: the buffer length, or the outbox's `count()` (one batch at most without it). */
+  pendingCount() {
+    if (!this.target) return 0;
+    if (this.outbox) return this.outbox.count ? this.outbox.count() : this.outbox.pending(this.batchSize).length;
+    return this.buffer.length;
+  }
+
+  /**
+   * Shutdown step one: stop the timer and keep sending, with the normal backoff, until nothing is
+   * pending or `timeoutMs` is spent. Awaitable and bounded, so a service can give the audit trail a
+   * budget (`AUDIT_DRAIN_MS`) that fits inside its `forceExitMs`. Returns what is still pending.
+   * @param {{ timeoutMs?: number }} [o]
+   * @returns {Promise<{ pending: number, timedOut: boolean }>}
+   */
+  async drain({ timeoutMs = 10_000 } = {}) {
+    this.#stopTimer();
+    if (!this.target) return { pending: 0, timedOut: false };
+    const deadline = Date.now() + timeoutMs;
+    while (this.pendingCount() > 0) {
+      const left = deadline - Date.now();
+      if (left <= 0) return { pending: this.pendingCount(), timedOut: true };
+      if (this.flushing) { await this.sleep(Math.min(50, left)); continue; }
+      await this.#flushAll({ deadline });
+    }
+    return { pending: 0, timedOut: false };
+  }
+
+  /**
+   * Shutdown step two: stop the timer and make exactly one request per pending batch, with no
+   * backoff, so the call ends within a few `timeoutMs` at most. What still fails is lost (buffer mode)
+   * or stays in the outbox for the next start. Call `drain()` first when the events matter.
+   */
+  async close() {
+    this.#stopTimer();
+    if (!this.target) return;
+    // A flush started by the timer may still be running its backoff; it is not awaited (it could sleep
+    // for up to a minute) — the events it holds stay in the buffer/outbox and get the one attempt below
+    // once it yields, or are left behind.
+    if (this.flushing) return;
+    await this.#flushAll({ attempts: 1 });
+  }
+
+  #stopTimer() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** @param {{ attempts?: number, deadline?: number }} o */
+  async #flushAll(o) {
     if (!this.target || this.flushing) return;
-    if (this.outbox) return this.#flushOutbox(this.outbox);
+    if (this.outbox) return this.#flushOutbox(this.outbox, o);
     if (this.buffer.length === 0) return;
     this.flushing = true;
     try {
       while (this.buffer.length) {
         const events = this.buffer.slice(0, this.batchSize);
-        const ok = await this.#send(events);
+        const ok = await this.#send(events, o);
         if (!ok) return;
         this.buffer.splice(0, events.length);
       }
@@ -137,8 +197,8 @@ export class AuditClient {
     }
   }
 
-  /** @param {OutboxSource} outbox */
-  async #flushOutbox(outbox) {
+  /** @param {OutboxSource} outbox @param {{ attempts?: number, deadline?: number }} o */
+  async #flushOutbox(outbox, o) {
     this.flushing = true;
     try {
       outbox.purge?.();
@@ -146,7 +206,7 @@ export class AuditClient {
         const rows = outbox.pending(this.batchSize);
         if (rows.length === 0) return;
         const events = rows.map((r) => ({ id: r.id, at: new Date(r.at).toISOString(), ...JSON.parse(r.payload) }));
-        const ok = await this.#send(events);
+        const ok = await this.#send(events, o);
         if (!ok) return;
         outbox.markSent(rows.map((r) => r.id));
       }
@@ -155,21 +215,20 @@ export class AuditClient {
     }
   }
 
-  /** Stop the timer and flush what is left, for graceful shutdown. */
-  async close() {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
-    await this.flush();
-  }
-
   /**
    * @param {object[]} events
+   * @param {{ attempts?: number, deadline?: number }} [o] `attempts` caps the tries (default `MAX_ATTEMPTS`);
+   *   `deadline` (epoch ms) stops before a backoff sleep that would overrun it.
    * @returns {Promise<boolean>} true when accepted or dropped for good; false to retry later.
    */
-  async #send(events) {
+  async #send(events, { attempts = AuditClient.MAX_ATTEMPTS, deadline = Infinity } = {}) {
     const target = /** @type {{ url: string, apiKey: string }} */ (this.target);
-    for (let attempt = 0; attempt < AuditClient.MAX_ATTEMPTS; attempt++) {
-      if (attempt > 0) await this.sleep(Math.min(30_000, 500 * 2 ** attempt));
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0) {
+        const wait = Math.min(30_000, 500 * 2 ** attempt);
+        if (Date.now() + wait > deadline) break;
+        await this.sleep(wait);
+      }
       try {
         const res = await this.fetch(`${target.url}/v1/events/batch`, {
           method: 'POST',
@@ -178,13 +237,14 @@ export class AuditClient {
           signal: AbortSignal.timeout(this.timeoutMs),
         });
         if (res.ok) { this.stats.sent += events.length; return true; }
-        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        // A redirect is a misconfigured target (fetch follows the safe ones itself); retrying it cannot help.
+        if ((res.status >= 300 && res.status < 400) || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
           this.logger.error({ status: res.status, body: (await res.text()).slice(0, 300), events: events.length }, 'audit batch rejected, dropping');
           this.stats.dropped += events.length;
           return true;
         }
       } catch (err) {
-        if (attempt === AuditClient.MAX_ATTEMPTS - 1) this.logger.warn({ err: err instanceof Error ? err.message : String(err), events: events.length }, 'audit service unreachable, keeping events for the next flush');
+        if (attempt === attempts - 1) this.logger.warn({ err: err instanceof Error ? err.message : String(err), events: events.length }, 'audit service unreachable, keeping events for the next flush');
       }
     }
     this.stats.failed++;

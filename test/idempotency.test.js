@@ -146,3 +146,19 @@ test('Idempotency: losing the insert race to a row that is already gone runs the
   assert.equal(res.statusCode, 201);
   assert.equal(n, 1);
 });
+
+test('Idempotency: identityOf lets a session-based service scope rows to its own identity instead of an API key', async () => {
+  const raw = new DatabaseSync(':memory:');
+  const a = Fastify();
+  Idempotency.register(a, { raw, identityOf: (r) => { const s = r.headers['x-session']; return typeof s === 'string' ? `session:${s}` : null; } });
+  let n = 0;
+  a.post('/things', { config: { idempotent: true } }, async (_r, reply) => reply.code(201).send({ n: ++n }));
+  await a.ready();
+  const call = (/** @type {Record<string, string>} */ headers) => a.inject({ method: 'POST', url: '/things', payload: { x: 1 }, headers: { 'idempotency-key': 'sess-key-0001', ...headers } });
+  assert.equal((await call({ 'x-session': 'a' })).headers['idempotent-replayed'], undefined);
+  assert.equal((await call({ 'x-session': 'a' })).headers['idempotent-replayed'], 'true', 'the same session replays');
+  assert.equal((await call({ 'x-session': 'b' })).headers['idempotent-replayed'], undefined, 'another session is another identity');
+  assert.equal((await call({})).headers['idempotent-replayed'], undefined, 'no identity: the request runs untouched');
+  assert.equal(n, 3);
+  await a.close();
+});

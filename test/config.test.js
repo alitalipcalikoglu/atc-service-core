@@ -128,3 +128,16 @@ test('EnvReader.url: https only, http with ALLOW_INSECURE_URLS=true, no credenti
   assert.throws(() => new EnvReader({ U: 'not a url' }).url('U'), /absolute URL/);
   assert.throws(() => new EnvReader({ U: 'https://user:pw@h' }).url('U'), /credentials/);
 });
+
+test('EnvReader.enum and EnvReader.duration', () => {
+  const r = new EnvReader({ MODE: 'strict', BAD: 'loose', D1: '1500', D2: '30s', D3: '5m', D4: '12h', D5: '7d', D6: '250ms', DBAD: '5 minutes', DBIG: '99999999999999999d' });
+  assert.equal(r.enum('MODE', ['strict', 'lenient'], 'lenient'), 'strict');
+  assert.equal(r.enum('MISSING', ['strict', 'lenient'], 'lenient'), 'lenient');
+  assert.throws(() => r.enum('BAD', ['strict', 'lenient'], 'lenient'), /BAD must be one of strict, lenient, got "loose"/);
+  assert.deepEqual(['D1', 'D2', 'D3', 'D4', 'D5', 'D6'].map((n) => r.duration(n, 0)), [1500, 30_000, 300_000, 43_200_000, 604_800_000, 250]);
+  assert.equal(r.duration('MISSING', 42), 42);
+  assert.throws(() => r.duration('DBAD', 0), /DBAD must be a duration such as 1500, 30s, 5m, 12h or 7d/);
+  assert.throws(() => r.duration('DBIG', 0), /DBIG is too large/);
+  assert.throws(() => r.duration('D2', 0, { min: 60_000 }), /D2 must be >= 60000 ms/);
+  assert.throws(() => r.duration('D5', 0, { max: 86_400_000 }), /D5 must be <= 86400000 ms/);
+});

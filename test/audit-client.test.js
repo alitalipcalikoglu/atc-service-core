@@ -177,3 +177,60 @@ test('AuditClient outbox mode: more pending rows than one batch drains in multip
   const firstBatchIds = JSON.parse(/** @type {any} */ (fetch.calls[0].opts).body).events.map((/** @type {any} */ e) => e.id);
   assert.deepEqual(firstBatchIds, ['id-0', 'id-1'], 'oldest rows first');
 });
+
+test('AuditClient: a 3xx is a misconfigured target and is dropped like a 4xx, not retried', async () => {
+  const f = fakeFetch([{ status: 301, ok: false, text: 'moved' }]);
+  const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: f, sleep: async () => {} });
+  c.record({ action: 'x' });
+  await c.flush();
+  assert.deepEqual([c.buffer.length, c.stats.dropped, f.calls.length], [0, 1, 1]);
+});
+
+test('AuditClient.close: exactly one request per pending batch, no backoff, what fails stays behind', async () => {
+  /** @type {number[]} */ const slept = [];
+  const f = fakeFetch([{ throws: true }]);
+  const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, batchSize: 2, logger: nullLogger(), fetch: f, sleep: async (ms) => { slept.push(ms); } });
+  c.start();
+  for (let i = 0; i < 5; i++) c.record({ action: `e${i}` });
+  await c.close();
+  assert.deepEqual([f.calls.length, slept.length, c.pendingCount(), c.timer], [1, 0, 5, null], 'one attempt for the first batch, no sleep, then it stops');
+  const ok = fakeFetch([{ status: 200 }]);
+  const d = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, batchSize: 2, logger: nullLogger(), fetch: ok, sleep: async () => {} });
+  for (let i = 0; i < 5; i++) d.record({ action: `e${i}` });
+  await d.close();
+  assert.deepEqual([ok.calls.length, d.pendingCount(), d.stats.sent], [3, 0, 5], 'a reachable target gets every batch, one request each');
+});
+
+test('AuditClient.drain: retries with backoff until empty or the budget is spent; pendingCount reports what is left', async () => {
+  let clock = 0;
+  const sleep = async (/** @type {number} */ ms) => { clock += ms; };
+  const f = fakeFetch([{ throws: true }, { throws: true }, { status: 200 }]);
+  const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: f, sleep });
+  c.start();
+  c.record({ action: 'x' });
+  assert.equal(c.pendingCount(), 1);
+  assert.deepEqual(await c.drain({ timeoutMs: 60_000 }), { pending: 0, timedOut: false });
+  assert.deepEqual([f.calls.length, c.timer, c.stats.sent], [3, null, 1]);
+
+  const down = fakeFetch([{ throws: true }]);
+  const realStart = Date.now();
+  const d = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: down, sleep: async (ms) => { await new Promise((r) => setTimeout(r, Math.min(ms, 5))); } });
+  d.record({ action: 'x' });
+  const out = await d.drain({ timeoutMs: 100 });
+  assert.deepEqual([out.pending, out.timedOut], [1, true]);
+  assert.ok(Date.now() - realStart < 2_000, 'a drain never outlives its budget by the backoff schedule');
+  assert.equal(d.pendingCount(), 1);
+  assert.equal(new AuditClient({ target: null }).pendingCount(), 0);
+});
+
+test('AuditClient outbox mode: pendingCount uses count() when the outbox offers it; drain and close work on the outbox', async () => {
+  const outbox = new FakeOutbox();
+  for (let i = 0; i < 3; i++) outbox.insert(`aud_${i}`, { action: 'x' });
+  const f = fakeFetch([{ status: 200 }]);
+  const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, batchSize: 1, logger: nullLogger(), fetch: f, sleep: async () => {}, outbox });
+  assert.equal(c.pendingCount(), 1, 'without count(): one batch at most');
+  /** @type {any} */ (outbox).count = () => outbox.rows.filter((r) => r.sentAt === null).length;
+  assert.equal(c.pendingCount(), 3);
+  assert.deepEqual(await c.drain({ timeoutMs: 1_000 }), { pending: 0, timedOut: false });
+  assert.equal(f.calls.length, 3);
+});

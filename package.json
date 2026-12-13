@@ -24,7 +24,9 @@
     "./trace": "./src/trace-context.js",
     "./request-context": "./src/request-context.js",
     "./idempotency": "./src/idempotency.js",
-    "./ids": "./src/ids.js"
+    "./ids": "./src/ids.js",
+    "./pagination": "./src/pagination.js",
+    "./service-client": "./src/service-client.js"
   },
   "scripts": {
     "test": "node --disable-warning=ExperimentalWarning --test \"test/**/*.test.js\"",

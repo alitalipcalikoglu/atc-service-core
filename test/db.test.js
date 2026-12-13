@@ -251,3 +251,36 @@ test('Database.transaction: an async fn is rejected (rolled back) instead of com
   assert.equal(/** @type {{ n: number }} */ (db.raw.prepare('SELECT count(*) AS n FROM t').get()).n, 0, 'the synchronous prefix was rolled back');
   db.close();
 });
+
+test('Database: pre-migration snapshots are kept to keepBackups (default 3), oldest removed; listBackups reads them newest first; close is idempotent', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'core-db-retention-'));
+  const path = join(dir, 'app.db');
+  try {
+    /** @param {number} n */
+    const schema = (n) => class extends Database { static MIGRATIONS = Array.from({ length: n }, (_, i) => (i === 0 ? 'CREATE TABLE t (id INTEGER PRIMARY KEY)' : `ALTER TABLE t ADD COLUMN c${i} TEXT`)); };
+    new (schema(1))(path).close();
+    for (let v = 2; v <= 6; v++) {
+      const db = new (schema(v))(path);
+      assert.ok(db.lastBackupPath, `v${v}: a snapshot is taken`);
+      db.close();
+      db.close();
+    }
+    const kept = Database.listBackups(path);
+    assert.equal(kept.length, 3, 'default retention keeps three snapshots');
+    assert.deepEqual(kept.map((b) => b.version), [5, 4, 3], 'newest first; the oldest two (pre-v1, pre-v2) were removed');
+    assert.ok(kept.every((b) => b.bytes > 0 && b.pid === process.pid && b.path.startsWith(join(dir, 'app.db.pre-v'))));
+    assert.equal(readdirSync(dir).filter((f) => f.includes('.pre-v')).length, 3);
+
+    const seven = new (schema(7))(path, { keepBackups: 1 });
+    assert.deepEqual(Database.listBackups(path).map((b) => b.version), [6], 'keepBackups: 1 keeps only the one just taken');
+    assert.equal(seven.prunedBackupPaths.length, 3);
+    seven.close();
+    const eight = new (schema(8))(path, { keepBackups: Infinity });
+    assert.deepEqual(Database.listBackups(path).map((b) => b.version), [7, 6], 'Infinity removes nothing');
+    eight.close();
+    assert.deepEqual(Database.listBackups(':memory:'), []);
+    assert.deepEqual(Database.listBackups(join(dir, 'missing', 'x.db')), [], 'a missing directory is an empty list');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

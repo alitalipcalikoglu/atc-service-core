@@ -1,5 +1,5 @@
 import { basename, dirname, join } from 'node:path';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ConfigError } from './config.js';
 
@@ -80,10 +80,15 @@ export class Database {
   /** @type {readonly string[]} */
   static MIGRATIONS = [];
 
+  /** Pre-migration snapshots kept per database file when the caller does not say otherwise. */
+  static KEEP_BACKUPS = 3;
+
   /**
    * @param {string} path File path, or ":memory:".
-   * @param {{ backupDir?: string }} [opts] `backupDir` overrides where the pre-migration snapshot is
-   *   written; defaults to the database file's own directory.
+   * @param {{ backupDir?: string, keepBackups?: number }} [opts] `backupDir` overrides where the
+   *   pre-migration snapshot is written; defaults to the database file's own directory. `keepBackups`
+   *   is how many `.pre-v*` snapshots of this file stay on disk after a new one is taken (oldest
+   *   removed first; default `Database.KEEP_BACKUPS`, `Infinity` keeps every one).
    */
   constructor(path, opts = {}) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -93,8 +98,10 @@ export class Database {
     this.raw = Database.#openWithRetry(path);
     /** Path of the pre-migration snapshot taken during this open, if any. @type {string|null} */
     this.lastBackupPath = null;
+    /** Older snapshots removed by retention during this open. @type {string[]} */
+    this.prunedBackupPaths = [];
     try {
-      this.#migrate(opts.backupDir);
+      this.#migrate(opts.backupDir, opts.keepBackups ?? Database.KEEP_BACKUPS);
     } catch (err) {
       // A failed migration must not leave the connection (and its file locks) open behind an
       // exception the caller cannot reach the instance from.
@@ -143,8 +150,8 @@ export class Database {
     return /** @type {{ user_version: number }} */ (this.raw.prepare('PRAGMA user_version').get()).user_version;
   }
 
-  /** @param {string|undefined} backupDir */
-  #migrate(backupDir) {
+  /** @param {string|undefined} backupDir @param {number} keepBackups */
+  #migrate(backupDir, keepBackups) {
     /** @type {readonly string[]} */
     const migrations = /** @type {typeof Database} */ (this.constructor).MIGRATIONS;
     // `CREATE TABLE IF NOT EXISTS` is idempotent, but SQLite's own schema-modification lock (not
@@ -166,7 +173,7 @@ export class Database {
       throw new ConfigError(`database is newer than this build supports (schema v${precheck}, build supports up to v${migrations.length}); refusing to open ${this.path}`);
     }
     if (precheck === migrations.length) return; // nothing pending: no lock needed, matches every normal open of an already-current database
-    this.#backup(precheck, backupDir);
+    this.#backup(precheck, backupDir, keepBackups);
     // From here on, a concurrent process opening this same file (e.g. a split api/worker pair's
     // simultaneous first start) may be racing this exact migration. Each iteration acquires
     // SQLite's write lock with BEGIN IMMEDIATE before deciding anything, then re-reads
@@ -206,10 +213,13 @@ export class Database {
    * destination filename includes this process's own pid specifically so two such concurrent
    * backups can never collide on the same path (each always succeeds, writing its own file), rather
    * than one of them failing with "output file already exists".
+   * After a snapshot is written the oldest ones beyond `keepBackups` are removed, so a database that
+   * is upgraded release after release does not grow a snapshot per release forever (they are full copies).
    * @param {number} currentVersion
    * @param {string|undefined} backupDir
+   * @param {number} keepBackups
    */
-  #backup(currentVersion, backupDir) {
+  #backup(currentVersion, backupDir, keepBackups) {
     if (this.path === ':memory:' || currentVersion === 0) return;
     const dir = backupDir || dirname(this.path);
     mkdirSync(dir, { recursive: true });
@@ -225,6 +235,40 @@ export class Database {
       return;
     }
     this.lastBackupPath = dest;
+    if (Number.isFinite(keepBackups)) {
+      const stale = Database.listBackups(this.path, dir).slice(Math.max(0, keepBackups));
+      for (const b of stale) {
+        rmSync(b.path, { force: true });
+        this.prunedBackupPaths.push(b.path);
+      }
+    }
+  }
+
+  /**
+   * Pre-migration snapshots of `path` in `backupDir` (default: the file's own directory), newest first.
+   * The name encodes what the snapshot is: `<file>.pre-v<version>-<taken at, epoch ms>-<pid>`.
+   * @param {string} path
+   * @param {string} [backupDir]
+   * @returns {{ path: string, version: number, takenAt: number, pid: number, bytes: number }[]}
+   */
+  static listBackups(path, backupDir) {
+    if (path === ':memory:') return [];
+    const dir = backupDir || dirname(path);
+    const prefix = `${basename(path)}.pre-v`;
+    /** @type {{ path: string, version: number, takenAt: number, pid: number, bytes: number }[]} */
+    const out = [];
+    let names;
+    try { names = readdirSync(dir); } catch { return out; }
+    for (const name of names) {
+      if (!name.startsWith(prefix)) continue;
+      const m = /^(\d+)-(\d+)-(\d+)$/.exec(name.slice(prefix.length));
+      if (!m) continue;
+      const full = join(dir, name);
+      let bytes = 0;
+      try { bytes = statSync(full).size; } catch { continue; }
+      out.push({ path: full, version: Number(m[1]), takenAt: Number(m[2]), pid: Number(m[3]), bytes });
+    }
+    return out.sort((a, b) => b.takenAt - a.takenAt || b.version - a.version);
   }
 
   /** @param {string} sql */
@@ -283,7 +327,13 @@ export class Database {
     return Number(r.bytes);
   }
 
+  /** Idempotent: a second call (a shutdown step and a test's `after` both closing) is a no-op. */
   close() {
+    if (this.#closed) return;
+    this.#closed = true;
     this.raw.close();
   }
+
+  /** @type {boolean} */
+  #closed = false;
 }

@@ -14,8 +14,10 @@ import { createHash } from 'node:crypto';
  * opt in, because the stored answer would be served again. Keys are scoped per caller identity: the
  * API key id plus `subjectOf(request)` (by default the `X-Actor` header and a hash of an
  * `X-Access-Token` / `Authorization` end-user token), so another person on the same key is never
- * served someone else's stored answer. Requests without the header, without an authenticated key
- * or with a streamed body are left alone.
+ * served someone else's stored answer. A service whose callers are sessions rather than API keys
+ * (end-user routes behind a cookie, the console) passes `identityOf(request)` returning the session's
+ * stable id — the identity the stored answer is scoped to. Requests without the header, without an
+ * identity or with a streamed body are left alone.
  *
  * Rows live in the service's own SQLite file (`service_idempotency`, created on first use, outside
  * the service's migrations), so several processes on one database share them.
@@ -34,9 +36,13 @@ export class Idempotency {
    * @param {number} [o.ttlMs]
    * @param {() => number} [o.now]
    * @param {(request: import('fastify').FastifyRequest) => string} [o.subjectOf]  Who is calling beyond the API key.
+   * @param {(request: import('fastify').FastifyRequest) => string|null} [o.identityOf]  The caller identity rows are
+   *   scoped to; default: the authenticated API key's id (`request.apiKey.id` or `request.apiKeyId`). A
+   *   session-based service returns its session or user id here; `null` leaves the request alone.
    */
-  constructor({ raw, ttlMs = Idempotency.TTL_MS, now = Date.now, subjectOf = Idempotency.defaultSubject }) {
+  constructor({ raw, ttlMs = Idempotency.TTL_MS, now = Date.now, subjectOf = Idempotency.defaultSubject, identityOf = Idempotency.apiKeyIdentity }) {
     this.subjectOf = subjectOf;
+    this.identityOf = identityOf;
     this.ttlMs = ttlMs;
     this.now = now;
     this.inserts = 0;
@@ -57,7 +63,7 @@ export class Idempotency {
   /**
    * Install the hooks on a Fastify instance (before its routes are declared).
    * @param {import('fastify').FastifyInstance} app
-   * @param {{ raw: import('node:sqlite').DatabaseSync, ttlMs?: number, now?: () => number, subjectOf?: (request: import('fastify').FastifyRequest) => string }} o
+   * @param {{ raw: import('node:sqlite').DatabaseSync, ttlMs?: number, now?: () => number, subjectOf?: (request: import('fastify').FastifyRequest) => string, identityOf?: (request: import('fastify').FastifyRequest) => string|null }} o
    */
   static register(app, o) {
     const idem = new Idempotency(o);
@@ -66,8 +72,8 @@ export class Idempotency {
     return idem;
   }
 
-  /** @param {import('fastify').FastifyRequest} request */
-  static #keyOf(request) {
+  /** The default identity: the authenticated API key's id. @param {import('fastify').FastifyRequest} request */
+  static apiKeyIdentity(request) {
     const r = /** @type {any} */ (request);
     const id = r.apiKey?.id ?? r.apiKeyId;
     return typeof id === 'string' && id ? id : null;
@@ -119,8 +125,8 @@ export class Idempotency {
     const header = request.headers[Idempotency.HEADER];
     if (header === undefined) return false;
     if (/** @type {any} */ (request.routeOptions?.config)?.idempotent !== true) return false;
-    const apiKeyId = Idempotency.#keyOf(request);
-    const keyId = apiKeyId ? `${apiKeyId}|${this.subjectOf(request)}` : null;
+    const identity = this.identityOf(request);
+    const keyId = identity ? `${identity}|${this.subjectOf(request)}` : null;
     const body = /** @type {any} */ (request.body);
     if (!keyId || (body && typeof body.pipe === 'function')) return false;
     if (typeof header !== 'string' || !Idempotency.KEY.test(header)) {

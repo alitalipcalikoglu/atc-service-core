@@ -17,7 +17,7 @@ test('package.json declares the exact subpaths this package actually has real ad
   // needing it, so it shipped speculative and was cut. This time it has concrete adopters (all 11
   // backend Fastify consumers plus console), driven by a real audit finding with tested trust
   // semantics, not speculative infrastructure.
-  assert.deepEqual(Object.keys(pkg.exports).sort(), ['./audit', './auth', './config', './db', './fastify', './http', './lifecycle', './log', './secrets', './trace', './request-context', './idempotency', './ids'].sort());
+  assert.deepEqual(Object.keys(pkg.exports).sort(), ['./audit', './auth', './config', './db', './fastify', './http', './lifecycle', './log', './secrets', './trace', './request-context', './idempotency', './ids', './pagination', './service-client'].sort());
 });
 
 test('every subpath resolves and exports its documented members', async () => {
@@ -63,6 +63,12 @@ test('every subpath resolves and exports its documented members', async () => {
 
   const requestContext = await import('../src/request-context.js');
   assert.ok(requestContext.RequestContext && typeof requestContext.RequestContext.run === 'function' && typeof requestContext.RequestContext.get === 'function');
+
+  const pagination = await import('../src/pagination.js');
+  assert.ok(pagination.Cursor && pagination.CursorError && pagination.Page && typeof pagination.Page.of === 'function');
+
+  const serviceClient = await import('../src/service-client.js');
+  assert.ok(serviceClient.ServiceClient && serviceClient.ServiceClientError);
 
   assert.equal(typeof fastifyHelpers.requestOptions, 'function');
   assert.equal(typeof fastifyHelpers.registerRequestContext, 'function');
