@@ -43,13 +43,15 @@ export class HttpCaller {
    * @param {number} timeoutMs
    * @param {string} [label] Noun used in error messages ("target responded 500", "target timed
    *   out"). Default matches scheduler's wording; webhook-out passes `'receiver'` to keep its own.
-   * @param {{ signal?: AbortSignal }} [opts] `signal`: aborting it destroys the request at once and
-   *   rejects with a non-retryable `CallError` whose `code` is `CANCELLED` (an operator cancelling an
-   *   in-flight run); already aborted = rejected before any socket is opened.
+   * @param {{ signal?: AbortSignal, maxResponse?: number }} [opts] `signal`: aborting it destroys the
+   *   request at once and rejects with a non-retryable `CallError` whose `code` is `CANCELLED` (an
+   *   operator cancelling an in-flight run); already aborted = rejected before any socket is opened.
+   *   `maxResponse`: bytes of the response body kept (default {@link MAX_RESPONSE}); a caller that
+   *   needs to parse the body (an OAuth token endpoint) raises it, deliveries keep the snippet.
    * @returns {Promise<{ httpStatus: number, response: string }>} 2xx outcome; rejects with
    *   {@link CallError} otherwise.
    */
-  static send(target, method, headers, body, timeoutMs, label = 'target', { signal } = {}) {
+  static send(target, method, headers, body, timeoutMs, label = 'target', { signal, maxResponse = HttpCaller.MAX_RESPONSE } = {}) {
     const client = target.url.protocol === 'https:' ? https : http;
     const cancelled = () => new CallError(`${label} call cancelled`, { retryable: false, code: 'CANCELLED' });
     if (signal?.aborted) return Promise.reject(cancelled());
@@ -83,7 +85,7 @@ export class HttpCaller {
         const chunks = [];
         let size = 0;
         const finish = () => {
-          const snippet = Buffer.concat(chunks).toString('utf8', 0, HttpCaller.MAX_RESPONSE).replace(/\s+/g, ' ').trim();
+          const snippet = Buffer.concat(chunks).toString('utf8', 0, maxResponse).replace(/\s+/g, ' ').trim();
           if (status >= 200 && status < 300) return settle(resolve, { httpStatus: status, response: snippet });
           settle(reject, new CallError(`${label} responded ${status}${snippet ? `: ${snippet.slice(0, 200)}` : ''}`, { httpStatus: status, response: snippet, retryable: HttpCaller.isRetryableStatus(status) }));
         };
@@ -93,7 +95,7 @@ export class HttpCaller {
           size += c.length;
           // The snippet is capped; once it is full the rest of the body is not read at all — the
           // response is destroyed so a multi-gigabyte body cannot hold the slot open.
-          if (size >= HttpCaller.MAX_RESPONSE) {
+          if (size >= maxResponse) {
             finish();
             res.destroy();
           }

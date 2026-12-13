@@ -125,3 +125,13 @@ test('send: an aborted signal destroys the request at once and rejects with a no
   done.abort();
   await assert.rejects(HttpCaller.send(target(port), 'GET', {}, '', 1_000, 'receiver', { signal: done.signal }), (/** @type {CallError} */ err) => err.code === 'CANCELLED' && /receiver call cancelled/.test(err.message));
 });
+
+test('send: maxResponse raises the kept body size for callers that parse the answer', async (t) => {
+  const big = 'x'.repeat(3_000);
+  const { port, close } = await withServer((req, res) => { res.writeHead(200); res.end(big); });
+  t.after(close);
+  const short = await HttpCaller.send(target(port), 'GET', {}, '', 2_000);
+  assert.equal(short.response.length, HttpCaller.MAX_RESPONSE);
+  const long = await HttpCaller.send(target(port), 'GET', {}, '', 2_000, 'target', { maxResponse: 8_192 });
+  assert.equal(long.response, big);
+});
