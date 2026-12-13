@@ -161,6 +161,16 @@ test('registerInfo: returns the full contract, defaults apiVersion to v1 and sch
   assert.deepEqual(res.json(), { service: 'widgets', version: '2.3.1', apiVersion: 'v1', capabilities: [], schemaVersion: null, serviceCore: SERVICE_CORE_VERSION });
 });
 
+test('registerInfo: extra() adds live service fields on every call and cannot override the contract fields', async () => {
+  const app = Fastify({ logger: false });
+  let paused = false;
+  registerInfo(app, { service: 'scheduler', version: '1.0.0', extra: () => ({ paused, service: 'spoofed' }) });
+  assert.equal((await app.inject({ method: 'GET', url: '/v1/info' })).json().paused, false);
+  paused = true;
+  const body = (await app.inject({ method: 'GET', url: '/v1/info' })).json();
+  assert.deepEqual([body.paused, body.service], [true, 'scheduler']);
+});
+
 test('registerInfo: reports real capabilities and a stateful service\'s schemaVersion verbatim (Stage 7)', async () => {
   const app = Fastify({ logger: false });
   registerInfo(app, { service: 'notify', version: '1.0.0', capabilities: ['email', 'webhook'], schemaVersion: 3 });

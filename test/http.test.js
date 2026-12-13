@@ -102,3 +102,26 @@ test('send: once the snippet cap is reached the response is destroyed, not drain
   assert.equal(out.response.length, HttpCaller.MAX_RESPONSE);
   assert.equal(ended, false, 'resolved before the server finished the body');
 });
+
+test('send: an aborted signal destroys the request at once and rejects with a non-retryable CANCELLED error', async (t) => {
+  let seen = false;
+  const { port, close } = await withServer((req) => { seen = true; req.on('close', () => {}); /* never answers */ });
+  t.after(close);
+  const ac = new AbortController();
+  const pending = HttpCaller.send(target(port), 'POST', {}, 'x', 10_000, 'target', { signal: ac.signal });
+  await new Promise((r) => setTimeout(r, 50));
+  const started = Date.now();
+  ac.abort();
+  await assert.rejects(pending, (/** @type {CallError} */ err) => {
+    assert.equal(err.code, 'CANCELLED');
+    assert.equal(err.retryable, false);
+    assert.match(err.message, /target call cancelled/);
+    return true;
+  });
+  assert.ok(Date.now() - started < 1_000, 'did not wait for the timeout');
+  assert.equal(seen, true);
+  // already aborted: rejected before any socket is opened
+  const done = new AbortController();
+  done.abort();
+  await assert.rejects(HttpCaller.send(target(port), 'GET', {}, '', 1_000, 'receiver', { signal: done.signal }), (/** @type {CallError} */ err) => err.code === 'CANCELLED' && /receiver call cancelled/.test(err.message));
+});

@@ -43,20 +43,31 @@ export class HttpCaller {
    * @param {number} timeoutMs
    * @param {string} [label] Noun used in error messages ("target responded 500", "target timed
    *   out"). Default matches scheduler's wording; webhook-out passes `'receiver'` to keep its own.
+   * @param {{ signal?: AbortSignal }} [opts] `signal`: aborting it destroys the request at once and
+   *   rejects with a non-retryable `CallError` whose `code` is `CANCELLED` (an operator cancelling an
+   *   in-flight run); already aborted = rejected before any socket is opened.
    * @returns {Promise<{ httpStatus: number, response: string }>} 2xx outcome; rejects with
    *   {@link CallError} otherwise.
    */
-  static send(target, method, headers, body, timeoutMs, label = 'target') {
+  static send(target, method, headers, body, timeoutMs, label = 'target', { signal } = {}) {
     const client = target.url.protocol === 'https:' ? https : http;
+    const cancelled = () => new CallError(`${label} call cancelled`, { retryable: false, code: 'CANCELLED' });
+    if (signal?.aborted) return Promise.reject(cancelled());
     return new Promise((resolve, reject) => {
       let settled = false;
       /** @type {NodeJS.Timeout|undefined} */
       let deadline;
+      const onAbort = () => {
+        const err = cancelled();
+        settle(reject, err);
+        req.destroy(err);
+      };
       /** @param {(v: any) => void} fn @param {any} value */
       const settle = (fn, value) => {
         if (settled) return;
         settled = true;
         clearTimeout(deadline);
+        signal?.removeEventListener('abort', onAbort);
         fn(value);
       };
       const req = client.request(target.url, {
@@ -100,6 +111,7 @@ export class HttpCaller {
       deadline = setTimeout(timedOut, timeoutMs);
       req.on('timeout', timedOut);
       req.on('error', (err) => settle(reject, err instanceof CallError ? err : new CallError(`request error: ${err.message}`, { retryable: true, code: /** @type {{ code?: string }} */ (err).code })));
+      signal?.addEventListener('abort', onAbort, { once: true });
       req.end(body);
     });
   }

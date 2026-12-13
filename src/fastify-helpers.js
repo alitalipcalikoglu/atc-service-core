@@ -237,10 +237,13 @@ export function metricsText(lines) {
  * - `serviceCore`: `SERVICE_CORE_VERSION` above — the copy of this package actually running,
  *   `null` for a service (gateway) that doesn't depend on service-core at all.
  * @param {import('fastify').FastifyInstance} app
- * @param {{ service: string, version: string, apiVersion?: string, capabilities?: string[], schemaVersion?: number|null }} opts
+ * @param {{ service: string, version: string, apiVersion?: string, capabilities?: string[], schemaVersion?: number|null, extra?: () => Record<string, unknown> }} opts
+ *   `extra`: live, service-specific fields merged into the answer on every call (scheduler's
+ *   `paused`); it cannot override the contract fields above.
  */
-export function registerInfo(app, { service, version, apiVersion = 'v1', capabilities = [], schemaVersion = null }) {
+export function registerInfo(app, { service, version, apiVersion = 'v1', capabilities = [], schemaVersion = null, extra }) {
   app.get('/v1/info', { logLevel: 'warn' }, async () => ({
+    ...(extra ? extra() : {}),
     service, version, apiVersion, capabilities, schemaVersion, serviceCore: SERVICE_CORE_VERSION,
   }));
 }
