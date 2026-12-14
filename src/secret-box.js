@@ -5,15 +5,16 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
  * database file then reveals nothing without the key.
  *
  * Two formats, both produced by the same class:
- * - `v1.<iv>.<ciphertext>.<tag>` — single-key, no key id recorded. What every caller got before
- *   Stage 4.1 (webhook-out still does, and still must: it never passes `keyId`).
+ * - `v1.<iv>.<ciphertext>.<tag>` — single-key, no key id recorded (a caller that never passes
+ *   `keyId`, such as webhook-out).
  * - `v2.<keyId>.<iv>.<ciphertext>.<tag>` — for a caller managing more than one key at once (a
  *   current key plus a previous one, for rotation) and needing to know *which* key a given sealed
  *   value needs, without guessing. `keyId` is `SecretBox.keyId(key)` — a fingerprint, not secret
  *   material itself, safe to store alongside the ciphertext.
  *
  * Which format `seal()` produces depends only on whether the instance was constructed with a
- * `keyId`; `open()` reads whichever format is actually there. This class does **not** manage more
+ * `keyId`; `open()` reads whichever format is actually there. Anything else (a plaintext value
+ * included) is not a sealed secret and `open()` throws: there is no plaintext passthrough. This class does **not** manage more
  * than one key — one instance, one key, matching this package's "generic primitive, not a
  * framework" rule (service-core README). A caller that needs a keyring (try the current key, fall
  * back to a previous one, re-seal under a new one) builds that on top, itself — see console's
@@ -78,18 +79,8 @@ export class SecretBox {
   }
 
   /**
-   * True when `text` is already in this class's sealed format (`v1.` or `v2.`), so callers can tell
-   * a sealed value apart from legacy plaintext without trying to open it.
-   * @param {string} text
-   */
-  static isSealed(text) {
-    return /^v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(text)
-      || /^v2\.[0-9a-f]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(text);
-  }
-
-  /**
    * The key id embedded in a `v2.`-format sealed value, or `null` for `v1.` (no id recorded) or a
-   * value that isn't sealed at all. Lets a caller managing several keys pick the right one before
+   * value in neither format. Lets a caller managing several keys pick the right one before
    * ever attempting to decrypt — see `open()`'s own id check, which this makes possible to do
    * *before* calling `open()` too, when the caller wants to choose the instance itself.
    * @param {string} sealed

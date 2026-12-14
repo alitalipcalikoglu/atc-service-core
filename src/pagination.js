@@ -2,7 +2,9 @@
  * Keyset paging the same way in every service: lists answer `{ items, nextCursor }`, the caller
  * passes `nextCursor` back as `cursor`, and a cursor is an opaque base64url string the service
  * alone can read. A cursor that does not decode, or does not pass the service's own check, is
- * `400 INVALID_CURSOR` (`CursorError`), the one code every service documents for it.
+ * `400 INVALID_CURSOR` (`CursorError`), the one code every service documents for it. The error
+ * carries `statusCode` and `code`, so a service lets it propagate and `createErrorHandler` answers
+ * `400 INVALID_CURSOR` without any per-service wrapping.
  */
 export class CursorError extends Error {
   /** @param {string} [message] */
@@ -11,8 +13,8 @@ export class CursorError extends Error {
     this.name = 'CursorError';
     /** @readonly */
     this.code = 'INVALID_CURSOR';
-    /** @readonly */
-    this.httpStatus = 400;
+    /** HTTP status the shared error handler (`createErrorHandler`) answers with. @readonly */
+    this.statusCode = 400;
   }
 }
 

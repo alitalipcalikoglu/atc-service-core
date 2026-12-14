@@ -15,8 +15,15 @@ export class ServiceClientError extends Error {
     super(message, info.cause === undefined ? undefined : { cause: info.cause });
     this.name = 'ServiceClientError';
     this.code = info.code;
+    /** The target's own status (data about the call, never the status of our reply); `null` without a response. */
     this.status = info.status ?? null;
     this.body = info.body;
+    /**
+     * HTTP status when the error reaches a reply: `504` when the target timed out or the deadline
+     * passed, `502` for every other failure of a dependency (its own 4xx included: our caller did
+     * nothing wrong).
+     */
+    this.statusCode = info.code === 'TIMEOUT' || info.code === 'DEADLINE' ? 504 : 502;
     this.retryable = info.retryable;
     /** Delay the target asked for (`Retry-After`), milliseconds; `undefined` when it sent none. @type {number|undefined} */
     this.retryAfterMs = undefined;

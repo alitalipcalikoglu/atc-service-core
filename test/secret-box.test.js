@@ -37,11 +37,12 @@ test('SecretBox: open fails when ciphertext or tag is tampered (authenticated en
   assert.throws(() => box.open([v, iv, flipped.toString('base64url'), tag].join('.')));
 });
 
-test('SecretBox.isSealed: distinguishes the sealed format from legacy plaintext', () => {
+test('regression: a plaintext value is a hard error, never passed through', () => {
   const box = new SecretBox(randomBytes(32));
-  assert.equal(SecretBox.isSealed(box.seal('x')), true);
-  assert.equal(SecretBox.isSealed('JBSWY3DPEHPK3PXP'), false, 'a plaintext base32 TOTP secret is not sealed');
-  assert.equal(SecretBox.isSealed(''), false);
+  assert.equal(/** @type {any} */ (SecretBox).isSealed, undefined, 'no plaintext detection helper');
+  for (const plain of ['JBSWY3DPEHPK3PXP', '', 'whsec_plain', 'v3.a.b.c']) {
+    assert.throws(() => box.open(plain), /unknown format/, plain);
+  }
 });
 
 test('regression: a v1 ciphertext sealed before Stage 4.1 (frozen fixture, no keyId support) still opens byte-for-byte the same — webhook-out\'s existing sealed secrets must never break', () => {
@@ -67,7 +68,6 @@ test('SecretBox v2 (keyed): seal() embeds the given keyId, open() accepts a matc
   assert.match(sealed, /^v2\./);
   assert.equal(SecretBox.peekKeyId(sealed), keyId);
   assert.equal(box.open(sealed), 'secret');
-  assert.equal(SecretBox.isSealed(sealed), true);
 });
 
 test('SecretBox v2: open() fail-closed refuses a value sealed under a different key id, before even attempting decryption', () => {

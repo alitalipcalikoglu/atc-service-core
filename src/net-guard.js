@@ -13,6 +13,11 @@ export class NetGuardError extends Error {
     this.code = code;
     /** False means the target itself is disallowed and must never be retried. */
     this.retryable = retryable;
+    /**
+     * HTTP status when the error reaches a reply: `422` for a target the guard refuses (the caller
+     * supplied a URL that may not be contacted), `502` for a transient resolution failure.
+     */
+    this.statusCode = retryable ? 502 : 422;
   }
 }
 

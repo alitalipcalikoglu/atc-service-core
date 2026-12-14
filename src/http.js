@@ -16,10 +16,13 @@ export class CallError extends Error {
   constructor(message, info) {
     super(message);
     this.name = 'CallError';
+    /** The upstream's own status (data about the call, never the status of our reply); `null` without a response. */
     this.httpStatus = info.httpStatus ?? null;
     this.response = info.response ?? '';
     this.retryable = info.retryable;
     this.code = info.code;
+    /** HTTP status when the error reaches a reply: `504` for a timeout, `502` for any other upstream failure. */
+    this.statusCode = info.code === 'TIMEOUT' ? 504 : 502;
   }
 }
 

@@ -53,7 +53,7 @@ test('every subpath resolves and exports its documented members', async () => {
   assert.equal(typeof fastifyHelpers.SERVICE_CORE_VERSION, 'string');
 
   const secrets = await import('../src/secret-box.js');
-  assert.ok(secrets.SecretBox && typeof secrets.SecretBox.isSealed === 'function');
+  assert.ok(secrets.SecretBox && typeof secrets.SecretBox.keyId === 'function');
 
   const log = await import('../src/console-logger.js');
   assert.ok(log.ConsoleLogger);

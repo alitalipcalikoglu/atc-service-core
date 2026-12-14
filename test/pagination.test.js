@@ -9,7 +9,7 @@ test('Cursor: encode/decode round trip, opaque base64url, shape check', () => {
   const isPos = (/** @type {Record<string, unknown>} */ p) => typeof p.at === 'number' && typeof p.id === 'string';
   assert.deepEqual(Cursor.decode(c, /** @type {any} */ (isPos)), { at: 1700000000000, id: 'evt_1' });
   for (const bad of ['', 'not base64!', Buffer.from('[1,2]').toString('base64url'), Buffer.from('"x"').toString('base64url'), Buffer.from('{').toString('base64url'), 'a'.repeat(Cursor.MAX_LENGTH + 1)]) {
-    assert.throws(() => Cursor.decode(bad), (e) => e instanceof CursorError && e.code === 'INVALID_CURSOR' && e.httpStatus === 400, JSON.stringify(bad.slice(0, 20)));
+    assert.throws(() => Cursor.decode(bad), (e) => e instanceof CursorError && e.code === 'INVALID_CURSOR' && e.statusCode === 400 && !('httpStatus' in e), JSON.stringify(bad.slice(0, 20)));
   }
   assert.throws(() => Cursor.decode(Cursor.encode({ at: 'nope' }), /** @type {any} */ (isPos)), CursorError, 'the shape check applies');
 });

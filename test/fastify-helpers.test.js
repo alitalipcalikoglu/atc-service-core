@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import Fastify from 'fastify';
 import { test } from 'node:test';
+import { Cursor, CursorError } from '../src/pagination.js';
+import { NetGuardError } from '../src/net-guard.js';
+import { CallError } from '../src/http.js';
+import { ServiceClientError } from '../src/service-client.js';
 import { createErrorHandler, jsonParser, metricsText, readServiceVersion, registerInfo, registerOpenApi, registerProbes, SERVICE_CORE_VERSION } from '../src/fastify-helpers.js';
 
 class DomainError extends Error {
@@ -64,6 +68,42 @@ test('createErrorHandler: extra hook handles its own case first (media\'s 413, a
   const res = await app.inject({ method: 'GET', url: '/qr' });
   assert.equal(res.statusCode, 400);
   assert.equal(res.json().error.code, 'QR_TOO_LONG');
+});
+
+test('regression: a bad cursor propagating from a route answers 400 INVALID_CURSOR without any service wrapping', async () => {
+  const app = Fastify({ logger: false });
+  app.setErrorHandler(createErrorHandler(DomainError));
+  app.get('/list', async (request) => ({ position: Cursor.decode(/** @type {any} */ (request.query).cursor) }));
+  const res = await app.inject({ method: 'GET', url: '/list?cursor=%21%21' });
+  assert.equal(res.statusCode, 400);
+  assert.deepEqual(res.json(), { error: { code: 'INVALID_CURSOR', message: 'cursor is not valid' } });
+  const ok = await app.inject({ method: 'GET', url: `/list?cursor=${Cursor.encode({ seq: 1 })}` });
+  assert.deepEqual(ok.json(), { position: { seq: 1 } });
+  assert.equal(new CursorError().statusCode, 400);
+});
+
+test('core error classes carry the status they answer with when they reach a reply', async () => {
+  const app = Fastify({ logger: false });
+  app.setErrorHandler(createErrorHandler(DomainError));
+  const errors = {
+    blocked: new NetGuardError('PRIVATE_ADDRESS', 'host resolves to a private address'),
+    dns: new NetGuardError('DNS_FAILED', 'could not resolve', { retryable: true }),
+    call: new CallError('target responded 404', { httpStatus: 404, retryable: false }),
+    callTimeout: new CallError('timed out', { retryable: true, code: 'TIMEOUT' }),
+    client: new ServiceClientError('HTTP 404', { code: 'NOT_FOUND', status: 404, retryable: false }),
+    deadline: new ServiceClientError('deadline', { code: 'DEADLINE', retryable: false }),
+  };
+  app.get('/:kind', async (request) => { throw errors[/** @type {keyof typeof errors} */ (/** @type {any} */ (request.params).kind)]; });
+  const blocked = await app.inject({ method: 'GET', url: '/blocked' });
+  assert.equal(blocked.statusCode, 422);
+  assert.equal(blocked.json().error.code, 'PRIVATE_ADDRESS');
+  assert.equal((await app.inject({ method: 'GET', url: '/dns' })).statusCode, 502);
+  assert.equal((await app.inject({ method: 'GET', url: '/call' })).statusCode, 502, 'the upstream 404 is data (httpStatus), not our status');
+  assert.equal(errors.call.httpStatus, 404);
+  assert.equal((await app.inject({ method: 'GET', url: '/callTimeout' })).statusCode, 504);
+  assert.equal((await app.inject({ method: 'GET', url: '/client' })).statusCode, 502);
+  assert.equal(errors.client.status, 404);
+  assert.equal((await app.inject({ method: 'GET', url: '/deadline' })).statusCode, 504);
 });
 
 test('registerProbes: /health always ok; /ready 503 with error until the check passes, cached for cacheMs', async () => {

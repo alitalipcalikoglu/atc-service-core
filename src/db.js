@@ -65,8 +65,7 @@ const MIGRATIONS_TABLE = `
  * This guarantee is specifically about *this database file's own local startup migration*, opened
  * by processes on the *same host* through `node:sqlite`. It says nothing about network filesystems,
  * distributed databases, or normal (post-startup) multi-process runtime access beyond what each
- * service's own lease/heartbeat model already provides — see the "Compatibility/performance" note in
- * the Phase 1 report for the exact boundary of what changed.
+ * service's own lease/heartbeat model already provides.
  *
  * This class does not cache prepared statements — every service already had its own idiom for that
  * (either a fixed set of named statements prepared once, or an ad hoc `Map` for dynamic SQL) and
