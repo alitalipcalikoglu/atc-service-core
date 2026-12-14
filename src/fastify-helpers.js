@@ -10,6 +10,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { LogStream } from './log-stream.js';
 import { RequestContext } from './request-context.js';
 import { TraceContext } from './trace-context.js';
 
@@ -51,7 +52,8 @@ export function readServiceVersion(importMetaUrl) {
 export function requestOptions({ logger = null, logLevel = 'info', extraRedact = [] } = {}) {
   return {
     loggerInstance: logger ?? undefined,
-    logger: logger ? undefined : { level: logLevel, redact: ['req.headers.authorization', ...extraRedact] },
+    // Bounded standard output: a log reader that falls behind costs dropped lines, never unbounded memory (see LogStream).
+    logger: logger ? undefined : { level: logLevel, redact: ['req.headers.authorization', ...extraRedact], stream: LogStream.stdout() },
     requestIdHeader: 'x-request-id',
     genReqId: () => randomUUID(),
   };
