@@ -93,3 +93,16 @@ test('requestOptions: the Fastify logger writes to the bounded process-wide LogS
   assert.equal(opts.logger.stream.maxBufferBytes, LogStream.DEFAULT_MAX_BUFFER_BYTES);
   assert.equal(requestOptions({ logger: /** @type {any} */ ({ info() {} }) }).logger, undefined, 'a caller-supplied logger is kept as it is');
 });
+
+test('LogStream: a long backlog is written in pieces of at most WRITE_BYTES, never re-copied whole', async () => {
+  const sizes = /** @type {number[]} */ ([]);
+  const fs = /** @type {any} */ ({
+    write(/** @type {number} */ _fd, /** @type {Buffer} */ _b, /** @type {number} */ _o, /** @type {number} */ len, /** @type {null} */ _p, /** @type {(e: null, n: number) => void} */ cb) { sizes.push(len); setImmediate(() => cb(null, Math.min(len, 4096))); },
+    writeSync() { return 0; },
+  });
+  const s = new LogStream({ fs, maxBufferBytes: 1024 * 1024 });
+  for (let i = 0; i < 5000; i++) s.write(`${'y'.repeat(199)}\n`);
+  await until(() => !s.writing && s.buffered === 0);
+  assert.ok(Math.max(...sizes) <= LogStream.WRITE_BYTES, `largest write ${Math.max(...sizes)}`);
+  assert.equal(sizes.length > 200, true, 'partial writes continue from where the last one stopped');
+});

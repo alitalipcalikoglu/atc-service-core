@@ -14,6 +14,8 @@ export class LogStream {
   static DEFAULT_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
   static DEFAULT_EXIT_FLUSH_MS = 2_000;
   static RETRY_MS = 10;
+  /** Largest single write: what a pipe takes at once, give or take. */
+  static WRITE_BYTES = 64 * 1024;
   /** @type {LogStream|null} */
   static #stdout = null;
 
@@ -78,8 +80,13 @@ export class LogStream {
       return;
     }
     this.writing = true;
-    const data = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks);
-    this.chunks = [data];
+    // Coalesce the head of the buffer into one write of at most WRITE_BYTES, never the whole backlog:
+    // re-copying megabytes for every partial write to a slow pipe would burn the CPU the requests need.
+    let n = 1;
+    let size = this.chunks[0].length;
+    while (n < this.chunks.length && size + this.chunks[n].length <= LogStream.WRITE_BYTES) size += this.chunks[n++].length;
+    if (n > 1) this.chunks.splice(0, n, Buffer.concat(this.chunks.slice(0, n), size));
+    const data = this.chunks[0];
     this.fs.write(this.fd, data, 0, data.length, null, (err, written) => {
       if (err) {
         const code = /** @type {NodeJS.ErrnoException} */ (err).code;
