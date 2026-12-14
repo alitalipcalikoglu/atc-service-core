@@ -81,6 +81,37 @@ test('ServiceClient: the NetGuard allowlist is checked before every attempt', as
   assert.deepEqual(await client(f, { baseUrl: 'http://internal.test', guard: open }).get('/x'), {});
 });
 
+test('ServiceClient: DNS, connect and response share one attempt budget; a hung resolver ends at the deadline', async () => {
+  const at = /** @type {any} */ ([{ address: '93.184.216.34', family: 4 }]);
+  // A resolver that never answers; the timer stands in for the pending getaddrinfo call.
+  const hung = new NetGuard({ lookup: /** @type {any} */ (() => new Promise(() => { setTimeout(() => {}, 2_000); })) });
+  const f = fakeFetch([{ status: 200, body: { ok: true } }]);
+  let started = Date.now();
+  await assert.rejects(client(f, { guard: hung, timeoutMs: 300, deadlineMs: 300, retries: 0 }).get('/x'), (/** @type {any} */ e) => e instanceof ServiceClientError && e.code === 'TIMEOUT' && e.statusCode === 504 && /** @type {any} */ (e.cause)?.code === 'TIMEOUT');
+  let took = Date.now() - started;
+  assert.ok(took >= 280 && took < 1_000, `ended at the deadline (${took} ms)`);
+  assert.equal(f.calls.length, 0, 'nothing is sent without a resolved address');
+
+  started = Date.now();
+  await assert.rejects(client(f, { guard: hung, timeoutMs: 150, deadlineMs: 2_000, retries: 1 }).get('/x'), (/** @type {any} */ e) => e.code === 'TIMEOUT' && e.retryable === true);
+  took = Date.now() - started;
+  assert.ok(took >= 280 && took < 1_500, `a DNS timeout is retried within the deadline (${took} ms)`);
+
+  // 200 ms of lookup leaves 100 ms of the 300 ms budget: a 150 ms answer is too late, a fast one is in time.
+  const slow = new NetGuard({ lookup: /** @type {any} */ (() => new Promise((r) => setTimeout(() => r(at), 200))) });
+  const late = /** @type {typeof fetch} */ ((_url, init) => new Promise((resolve, reject) => {
+    const answer = setTimeout(() => resolve(new Response('{}', { status: 200 })), 150);
+    init?.signal?.addEventListener('abort', () => { clearTimeout(answer); reject(Object.assign(new Error('aborted'), { name: 'TimeoutError' })); });
+  }));
+  await assert.rejects(new ServiceClient({ baseUrl: 'https://mt.test', guard: slow, fetch: late, timeoutMs: 300, deadlineMs: 300, retries: 0 }).get('/x'), (/** @type {any} */ e) => e.code === 'TIMEOUT');
+  assert.deepEqual(await client(fakeFetch([{ status: 200, body: { ok: true } }]), { guard: slow, timeoutMs: 300, deadlineMs: 300, retries: 0 }).get('/x'), { ok: true });
+
+  // The signal handed to fetch is the one the lookup raced: started before the lookup.
+  const seen = fakeFetch([{ status: 200, body: {} }]);
+  await client(seen, { guard: slow, timeoutMs: 300, retries: 0 }).get('/x');
+  assert.ok(seen.calls[0].init.signal instanceof AbortSignal);
+});
+
 test('ServiceClient.parseRetryAfter: seconds or an HTTP date', () => {
   assert.equal(ServiceClient.parseRetryAfter('3', 0), 3000);
   assert.equal(ServiceClient.parseRetryAfter(new Date(10_000).toUTCString(), 4_000), 6000);

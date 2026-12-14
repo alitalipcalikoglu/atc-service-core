@@ -32,7 +32,8 @@ export class ServiceClientError extends Error {
 
 /**
  * JSON client for one platform service, the shape every consumer used to copy: bearer key, JSON in
- * and out, a per-attempt timeout plus a total deadline, bounded retries with backoff on transient
+ * and out, a per-attempt timeout (one budget for the guard's DNS lookup, connect and response) plus a
+ * total deadline, bounded retries with backoff on transient
  * failures (network errors, 408/425/429/5xx, `Retry-After` honoured up to the deadline), and an
  * optional {@link NetGuard} allowlist check before each attempt. The guard is an allowlist here
  * (private addresses, scheme, host list), not address pinning: a caller-supplied URL that must be
@@ -52,7 +53,7 @@ export class ServiceClient {
    * @param {number} [o.retries] Extra attempts after the first, default 2.
    * @param {number} [o.backoffMs] First backoff, doubled per retry, default 200 (capped at 5000).
    * @param {number} [o.maxResponseBytes] Default 8 MiB.
-   * @param {import('./net-guard.js').NetGuard} [o.guard] Checked before every attempt (DNS included).
+   * @param {import('./net-guard.js').NetGuard} [o.guard] Checked before every attempt (DNS included, inside the attempt's budget).
    * @param {Record<string, string>} [o.headers] Sent with every request (`X-Actor`, propagation headers).
    * @param {typeof fetch} [o.fetch]
    * @param {(ms: number) => Promise<void>} [o.sleep]
@@ -118,9 +119,18 @@ export class ServiceClient {
     for (let attempt = 0; attempt < attempts; attempt++) {
       const left = deadline - this.now();
       if (left <= 0) throw new ServiceClientError(`${this.name}: deadline of ${this.deadlineMs} ms spent${last ? ` (last: ${last.message})` : ''}`, { code: 'DEADLINE', retryable: false, cause: last });
+      // One budget per attempt for DNS, connect and response: the guard's lookup races the same
+      // signal that later ends the request, and whatever the lookup took is gone from the response.
+      const budget = Math.min(this.timeoutMs, left);
+      const started = this.now();
+      const signal = AbortSignal.timeout(budget);
       try {
-        if (this.guard) await this.guard.resolve(url);
-        return await this.#attempt(method, url, headers, body, Math.min(this.timeoutMs, left));
+        if (this.guard) {
+          await this.guard.resolve(url, { signal });
+          const remaining = Math.min(budget - (this.now() - started), deadline - this.now());
+          if (remaining <= 0 || signal.aborted) throw new ServiceClientError(`${this.name}: no answer within ${budget} ms (address lookup used the budget)`, { code: 'TIMEOUT', retryable: true });
+        }
+        return await this.#attempt(method, url, headers, body, budget, signal);
       } catch (err) {
         last = ServiceClient.#wrap(err, this.name);
         if (!last.retryable || attempt === attempts - 1) throw last;
@@ -140,14 +150,16 @@ export class ServiceClient {
   }
 
   /**
-   * @param {string} method @param {string} url @param {Record<string, string>} headers @param {string|undefined} body @param {number} timeoutMs
+   * @param {string} method @param {string} url @param {Record<string, string>} headers @param {string|undefined} body
+   * @param {number} timeoutMs The attempt's budget, for the error message.
+   * @param {AbortSignal} signal Ends the attempt; started before the address lookup.
    * @returns {Promise<any>}
    */
-  async #attempt(method, url, headers, body, timeoutMs) {
+  async #attempt(method, url, headers, body, timeoutMs, signal) {
     /** @type {Response} */
     let res;
     try {
-      res = await this.fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
+      res = await this.fetch(url, { method, headers, body, signal, redirect: 'error' });
     } catch (err) {
       const timeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
       throw new ServiceClientError(`${this.name}: ${timeout ? `no answer within ${timeoutMs} ms` : `unreachable (${err instanceof Error ? err.message : String(err)})`}`, { code: timeout ? 'TIMEOUT' : 'NETWORK', retryable: true, cause: err });
@@ -174,6 +186,7 @@ export class ServiceClient {
   /** @param {unknown} err @param {string} name */
   static #wrap(err, name) {
     if (err instanceof ServiceClientError) return err;
+    if (err instanceof NetGuardError && err.code === 'TIMEOUT') return new ServiceClientError(`${name}: ${err.message}`, { code: 'TIMEOUT', retryable: true, cause: err });
     if (err instanceof NetGuardError) return new ServiceClientError(`${name}: ${err.message}`, { code: 'TARGET_BLOCKED', retryable: err.retryable === true, cause: err });
     return new ServiceClientError(`${name}: ${err instanceof Error ? err.message : String(err)}`, { code: 'NETWORK', retryable: true, cause: err });
   }

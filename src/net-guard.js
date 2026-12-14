@@ -5,9 +5,9 @@ export class NetGuardError extends Error {
   /**
    * @param {string} code
    * @param {string} message
-   * @param {{ retryable?: boolean }} [opts]
+   * @param {{ retryable?: boolean, statusCode?: number }} [opts]
    */
-  constructor(code, message, { retryable = false } = {}) {
+  constructor(code, message, { retryable = false, statusCode } = {}) {
     super(message);
     this.name = 'NetGuardError';
     this.code = code;
@@ -15,9 +15,11 @@ export class NetGuardError extends Error {
     this.retryable = retryable;
     /**
      * HTTP status when the error reaches a reply: `422` for a target the guard refuses (the caller
-     * supplied a URL that may not be contacted), `502` for a transient resolution failure.
+     * supplied a URL that may not be contacted), `502` for a transient resolution failure, `504`
+     * when the lookup outlived the caller's deadline (`TIMEOUT`) and `499` when the caller gave up
+     * on it (`ABORTED`).
      */
-    this.statusCode = retryable ? 502 : 422;
+    this.statusCode = statusCode ?? (retryable ? 502 : 422);
   }
 }
 
@@ -78,12 +80,21 @@ export class NetGuard {
 
   /**
    * Validate a URL and resolve it to a single address, public unless `allowPrivate`.
+   *
+   * `signal` bounds the lookup: the resolver call races it, so a resolver that never answers cannot
+   * hold the caller past its deadline. When the signal aborts first the result is a `NetGuardError`
+   * with code `TIMEOUT` (retryable, `504`) if its reason is a `TimeoutError` (`AbortSignal.timeout`),
+   * otherwise `ABORTED` (not retryable, `499`). An already aborted signal fails before any lookup.
+   * The resolver call itself cannot be cancelled (getaddrinfo runs to its end in the thread pool);
+   * its late answer is dropped.
    * @param {string} rawUrl
+   * @param {{ signal?: AbortSignal }} [opts]
    * @returns {Promise<VettedTarget>}
    */
-  async resolve(rawUrl) {
+  async resolve(rawUrl, { signal } = {}) {
     const url = this.check(rawUrl);
     const host = url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname;
+    if (signal?.aborted) throw NetGuard.#abortError(signal, host);
 
     /** @type {{ address: string, family: number }[]} */
     let addresses;
@@ -91,10 +102,12 @@ export class NetGuard {
       addresses = [{ address: host, family: isIPv4(host) ? 4 : 6 }];
     } else {
       try {
-        addresses = await this.lookup(host, { all: true });
-      } catch {
+        addresses = await NetGuard.#race(this.lookup(host, { all: true }), signal, host);
+      } catch (err) {
+        if (err instanceof NetGuardError) throw err;
         throw new NetGuardError('DNS_FAILED', `could not resolve "${host}"`, { retryable: true });
       }
+      if (signal?.aborted) throw NetGuard.#abortError(signal, host);
     }
     if (!addresses.length) throw new NetGuardError('DNS_FAILED', `"${host}" has no addresses`);
     const bad = this.allowPrivate ? undefined : addresses.find((a) => !this.isPublic(a.address));
@@ -102,6 +115,27 @@ export class NetGuard {
 
     const pick = addresses[0];
     return { url, address: pick.address, family: /** @type {4|6} */ (pick.family) };
+  }
+
+  /**
+   * `work`, or a rejection with the abort error as soon as `signal` aborts.
+   * @template T @param {Promise<T>} work @param {AbortSignal|undefined} signal @param {string} host @returns {Promise<T>}
+   */
+  static #race(work, signal, host) {
+    if (!signal) return work;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(NetGuard.#abortError(signal, host));
+      signal.addEventListener('abort', onAbort, { once: true });
+      work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+    });
+  }
+
+  /** @param {AbortSignal} signal @param {string} host */
+  static #abortError(signal, host) {
+    const what = `resolving "${host}"`;
+    const reason = /** @type {{ name?: unknown }|undefined} */ (signal.reason);
+    if (reason?.name === 'TimeoutError') return new NetGuardError('TIMEOUT', `deadline passed while ${what}`, { retryable: true, statusCode: 504 });
+    return new NetGuardError('ABORTED', `caller aborted while ${what}`, { retryable: false, statusCode: 499 });
   }
 
   /**

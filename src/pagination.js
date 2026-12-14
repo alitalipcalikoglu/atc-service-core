@@ -19,8 +19,12 @@ export class CursorError extends Error {
 }
 
 export class Cursor {
-  /** A cursor longer than this is refused before it is decoded. */
-  static MAX_LENGTH = 512;
+  /**
+   * Default length limit: a cursor longer than this is refused before it is decoded. Large enough
+   * for keyset positions built from long natural keys (a 200-character name in any script plus a
+   * 200-character id); a list with a tighter or looser bound passes `maxLength` to `decode`.
+   */
+  static MAX_LENGTH = 2048;
 
   /**
    * Opaque form of the keyset position (`{ at, id }`, `{ seq }`, ...). JSON, base64url, no padding.
@@ -32,14 +36,16 @@ export class Cursor {
 
   /**
    * The position behind a cursor. `check` is the service's own shape test (`(p) => typeof p.seq === 'number'`);
-   * a cursor that fails it, or is not valid base64url JSON of an object, throws `CursorError`.
+   * a cursor that fails it, is longer than `maxLength`, or is not valid base64url JSON of an object,
+   * throws `CursorError`.
    * @template {Record<string, unknown>} T
    * @param {string} raw
    * @param {(position: Record<string, unknown>) => position is T} [check]
+   * @param {{ maxLength?: number }} [opts] `maxLength`: characters accepted, default {@link Cursor.MAX_LENGTH}.
    * @returns {T}
    */
-  static decode(raw, check) {
-    if (typeof raw !== 'string' || raw === '' || raw.length > Cursor.MAX_LENGTH || !/^[A-Za-z0-9_-]+$/.test(raw)) throw new CursorError();
+  static decode(raw, check, { maxLength = Cursor.MAX_LENGTH } = {}) {
+    if (typeof raw !== 'string' || raw === '' || raw.length > maxLength || !/^[A-Za-z0-9_-]+$/.test(raw)) throw new CursorError();
     /** @type {unknown} */
     let position;
     try { position = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')); } catch { throw new CursorError(); }

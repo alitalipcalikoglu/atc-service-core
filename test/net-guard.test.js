@@ -30,6 +30,29 @@ test('resolve: pins a public address; rejects private unless allowPrivate; DNS f
   await assert.rejects(failing.resolve('https://x.test/'), (/** @type {any} */ e) => e.code === 'DNS_FAILED' && e.retryable === true);
 });
 
+test('resolve: the signal bounds the lookup; timeout is TIMEOUT 504 retryable, an abort is ABORTED 499', async () => {
+  // A resolver that never answers; the timer stands in for the pending getaddrinfo call.
+  const hung = /** @type {any} */ (() => new Promise(() => { setTimeout(() => {}, 1_000); }));
+  const guard = new NetGuard({ lookup: hung });
+  const started = Date.now();
+  await assert.rejects(guard.resolve('https://slow.test/', { signal: AbortSignal.timeout(80) }), (/** @type {any} */ e) => e instanceof NetGuardError && e.code === 'TIMEOUT' && e.statusCode === 504 && e.retryable === true);
+  const took = Date.now() - started;
+  assert.ok(took >= 70 && took < 600, `ended at the deadline (${took} ms)`);
+
+  const ctl = new AbortController();
+  const pending = guard.resolve('https://slow.test/', { signal: ctl.signal });
+  setTimeout(() => ctl.abort(), 20);
+  await assert.rejects(pending, (/** @type {any} */ e) => e.code === 'ABORTED' && e.statusCode === 499 && e.retryable === false);
+
+  let calls = 0;
+  const counting = new NetGuard({ lookup: /** @type {any} */ (async () => { calls++; return [{ address: '93.184.216.34', family: 4 }]; }) });
+  await assert.rejects(counting.resolve('https://x.test/', { signal: AbortSignal.abort() }), (/** @type {any} */ e) => e.code === 'ABORTED');
+  assert.equal(calls, 0, 'an already aborted signal fails before any lookup');
+  assert.equal((await counting.resolve('https://x.test/', { signal: AbortSignal.timeout(1_000) })).address, '93.184.216.34', 'a lookup inside the budget resolves');
+  const refused = new NetGuard({ lookup: /** @type {any} */ (async () => { throw new Error('nxdomain'); }) });
+  await assert.rejects(refused.resolve('https://x.test/', { signal: AbortSignal.timeout(1_000) }), (/** @type {any} */ e) => e.code === 'DNS_FAILED' && e.statusCode === 502);
+});
+
 test('resolve: literal IP addresses skip DNS entirely', async () => {
   const guard = new NetGuard({ allowPrivate: true });
   const vetted = await guard.resolve('https://127.0.0.1:9999/');
