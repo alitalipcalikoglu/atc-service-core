@@ -386,3 +386,65 @@ test('AuditMetrics: enabled flag, outcome counters, the pending gauge and the re
   const off = AuditMetrics.lines(undefined);
   assert.ok(off.includes('audit_forward_enabled 0') && off.includes('audit_forward_events_total{result="recorded"} 0') && off.includes('audit_forward_refused_status 0'));
 });
+
+/** Values an event may carry by mistake: no string form, or no JSON form. */
+const HOSTILE = () => {
+  const cyclic = /** @type {any} */ ({ a: 1 });
+  cyclic.self = cyclic;
+  return {
+    'an object with a broken toString': JSON.parse('{"toString":1,"valueOf":1}'), 'an object without a prototype': Object.create(null), 'a symbol': Symbol('x'), 'a function': () => {},
+    'a cyclic object': cyclic, 'a bigint': 12n, 'an object whose toJSON throws': { toJSON() { throw new Error('no'); } }, 'NaN': NaN,
+  };
+};
+
+test('AuditClient.clamp: total over any field value; the result always has a JSON form', () => {
+  for (const [name, v] of Object.entries(HOSTILE())) {
+    for (const field of ['id', 'at', 'action', 'outcome', 'actor', 'target', 'ip', 'userAgent', 'requestId', 'meta']) {
+      assert.doesNotThrow(() => JSON.stringify(AuditClient.clamp(/** @type {any} */ ({ id: 'aud_12345678', action: 'x.y', [field]: v }))), `${field}: ${name}`);
+    }
+    for (const field of ['type', 'id', 'name']) {
+      assert.doesNotThrow(() => JSON.stringify(AuditClient.clamp(/** @type {any} */ ({ action: 'x.y', target: { type: 't', id: '1', [field]: v } }))), `target.${field}: ${name}`);
+    }
+    assert.doesNotThrow(() => JSON.stringify(AuditClient.clamp({ action: 'x.y', meta: { deep: [v] } })), `inside meta: ${name}`);
+  }
+  assert.deepEqual(AuditClient.clamp(/** @type {any} */ ({ action: 'x.y', actor: { type: 'user', id: 42 }, target: { type: 'row', id: 12n }, meta: { n: 12n } })), { action: 'x.y', actor: { type: 'user', id: '42' }, target: { type: 'row', id: '12' }, meta: { n: '12' } }, 'numbers and bigints have a string form');
+  const cyclic = HOSTILE()['a cyclic object'];
+  assert.deepEqual(AuditClient.clamp({ action: 'x.y', meta: cyclic }), { action: 'x.y', meta: { metaRefused: 'NOT_SERIALIZABLE' } });
+});
+
+test('AuditClient: a malformed event never holds up the ones behind it, in both modes', async () => {
+  for (const [name, v] of Object.entries(HOSTILE())) {
+    for (const bad of [{ action: 'x.bad', target: { type: 't', id: v } }, { action: 'x.bad', meta: { v } }, { action: 'x.bad', meta: v }]) {
+      const s = auditService(() => null);
+      const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: s.fetch, sleep: async () => {} });
+      assert.doesNotThrow(() => c.record(/** @type {any} */ (bad)), name);
+      c.record({ action: 'x.good' });
+      await c.flush();
+      assert.ok(s.stored.some((e) => e.action === 'x.good'), `delivered behind ${name}`);
+      assert.equal(c.buffer.length, 0);
+    }
+  }
+  const outbox = new FakeOutbox();
+  outbox.insert('row-0001', { action: 'x.bad', target: { type: 't', id: { toString: 1, valueOf: 1 } } });
+  outbox.insert('row-0002', { action: 'x.bad', actor: null, target: { type: { toString: 1, valueOf: 1 }, id: 'a' } });
+  outbox.rows.push({ id: 'row-0003', at: NaN, payload: '{"action":"x.bad"}', sentAt: null }); // no such time: toISOString throws
+  outbox.insert('row-0004', { action: 'x.good' });
+  const s = auditService(() => null);
+  const d = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: s.fetch, sleep: async () => {}, outbox });
+  await d.flush();
+  assert.ok(s.stored.some((e) => e.id === 'row-0004'));
+  assert.equal(outbox.pending(10).length, 0);
+});
+
+test('AuditClient: an event that cannot be read is dropped alone, counted and logged, at record() and in the buffer', async () => {
+  const unreadable = () => /** @type {any} */ ({ action: 'x.bad', get target() { throw new Error('unreadable'); } });
+  const s = auditService(() => null);
+  /** @type {any[]} */ const errors = [];
+  const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: { warn() {}, error: (o) => errors.push(o) }, fetch: s.fetch, sleep: async () => {} });
+  assert.equal(c.record(unreadable()), false);
+  assert.deepEqual([c.buffer.length, c.stats.dropped, errors.length], [0, 1, 1], 'never enters the buffer');
+  c.buffer.push(unreadable()); // as if it had got in
+  c.record({ action: 'x.good' });
+  await c.flush();
+  assert.deepEqual([s.stored.map((e) => e.action), c.buffer.length, c.stats.dropped, c.stats.sent, errors.length], [['x.good'], 0, 2, 1, 2]);
+});

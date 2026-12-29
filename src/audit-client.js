@@ -129,19 +129,29 @@ export class AuditClient {
   /**
    * Queue one event. Returns false when forwarding is disabled. Not for outbox mode — the whole
    * point of that mode is that the caller inserts the row itself, inside its own transaction; this
-   * throws rather than silently accepting an event that would bypass that guarantee.
+   * throws rather than silently accepting an event that would bypass that guarantee. The event is
+   * clamped ({@link clamp}) and copied here, so a malformed one never enters the buffer: one that
+   * cannot even be read is dropped with an error line, and `false` is returned.
    * @param {AuditEvent} e
    */
   record(e) {
     if (this.outbox) throw new Error('AuditClient.record() is not used in outbox mode — insert into the outbox table directly, in the same transaction as the business mutation');
     if (!this.target) return false;
+    /** @type {WireEvent & { id: string, at: string }} */
+    let event;
+    try {
+      event = { id: Ids.create('aud'), at: new Date().toISOString(), .../** @type {AuditEvent} */ (AuditClient.clamp(e)) };
+    } catch (err) {
+      this.#drop('', undefined, { err: err instanceof Error ? err.message : 'unreadable' });
+      return false;
+    }
     if (this.buffer.length >= AuditClient.MAX_BUFFER) {
       this.buffer.shift();
       this.stats.dropped++;
       // One line for the first and then every thousandth: a full buffer under load must not flood the log.
       if (this.overflow++ % 1_000 === 0) this.logger.warn({ buffered: this.buffer.length, droppedSoFar: this.overflow, refusedStatus: this.refusal?.status }, 'audit buffer full, dropping oldest events');
     }
-    this.buffer.push({ id: Ids.create('aud'), at: new Date().toISOString(), ...e });
+    this.buffer.push(event);
     this.stats.recorded++;
     return true;
   }
@@ -232,9 +242,18 @@ export class AuditClient {
   async #flushBuffer(o) {
     const pass = { ...o, maxAgeMs: Infinity };
     while (this.buffer.length && Date.now() < (o.deadline ?? Infinity)) {
-      const batch = this.buffer.slice(0, this.batchSize).map((e) => ({ key: e, event: AuditClient.clamp(e) }));
+      /** @type {OutgoingEvent[]} */
+      const batch = [];
+      for (const e of this.buffer.slice(0, this.batchSize)) {
+        try {
+          batch.push({ key: e, event: AuditClient.clamp(e) });
+        } catch (err) {
+          this.#drop('', undefined, { err: err instanceof Error ? err.message : 'unreadable' });
+          this.#forget(new Set([e]));
+        }
+      }
       // By identity, not by position: a full buffer may have shifted its head out while the batch was on the wire.
-      if (!(await this.#deliver(batch, pass, (done) => this.#forget(new Set(done))))) return;
+      if (batch.length && !(await this.#deliver(batch, pass, (done) => this.#forget(new Set(done))))) return;
     }
   }
 
@@ -329,30 +348,60 @@ export class AuditClient {
   /**
    * The event as the audit service accepts it: known fields only, over-long ones cut, empty ones left
    * out, an `ip` that is not an address left out. An actor or target id over the limit keeps its
-   * start plus a hash of the whole, so two long ids never become the same one.
+   * start plus a hash of the whole, so two long ids never become the same one. Whatever a field
+   * holds, the result has a JSON form: a value without a string form (an object, a symbol) is left
+   * out, and a `meta` that cannot be serialized (cyclic, a throwing `toJSON`) becomes
+   * `{ metaRefused: 'NOT_SERIALIZABLE' }`. Only an event whose own properties cannot be read throws.
    * @param {AuditEvent & { id?: string, at?: string }} e
    * @returns {WireEvent}
    */
   static clamp(e) {
     const L = AuditClient.LIMITS;
-    const cut = (/** @type {unknown} */ v, /** @type {number} */ max) => (v === undefined || v === null || v === '' ? undefined : String(v).slice(0, max).replace(/[\uD800-\uDBFF]$/, ''));
-    const party = (/** @type {AuditParty|null|undefined} */ p) => {
-      const id = p ? AuditClient.#clampId(p.id) : undefined;
-      return p && id !== undefined ? { type: /** @type {string} */ (cut(p.type, L.kind)), id, name: cut(p.name, L.name) } : undefined;
+    const ip = AuditClient.#cut(e.ip, L.ip + 1);
+    /** @type {Record<string, unknown>} */
+    const out = {
+      id: AuditClient.#text(e.id), at: AuditClient.#text(e.at), action: AuditClient.#cut(e.action, L.action) ?? '', outcome: AuditClient.#text(e.outcome),
+      actor: AuditClient.#party(e.actor), target: AuditClient.#party(e.target), ip: ip && ip.length <= L.ip && isIP(ip) ? ip : undefined,
+      userAgent: AuditClient.#cut(e.userAgent, L.userAgent), requestId: AuditClient.#cut(e.requestId, L.requestId), meta: AuditClient.#meta(e.meta),
     };
-    const ip = e.ip && e.ip.length <= L.ip && isIP(e.ip) ? e.ip : undefined;
-    return {
-      id: e.id, at: e.at, action: String(e.action).slice(0, L.action), outcome: e.outcome ?? undefined, actor: party(e.actor), target: party(e.target),
-      ip, userAgent: cut(e.userAgent, L.userAgent), requestId: cut(e.requestId, L.requestId), meta: e.meta ?? undefined,
-    };
+    for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k];
+    return /** @type {any} */ (out);
+  }
+
+  /** The text of a string, number, boolean or bigint; undefined for anything else and for ''. @param {unknown} v @returns {string|undefined} */
+  static #text(v) {
+    return typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint' ? String(v) || undefined : undefined;
+  }
+
+  /** At most `max` characters of a value's text, never ending in half a surrogate pair. @param {unknown} v @param {number} max */
+  static #cut(v, max) {
+    const text = AuditClient.#text(v);
+    return text === undefined || text.length <= max ? text : text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
+  }
+
+  /** @param {AuditParty|null|undefined} p @returns {AuditParty|undefined} */
+  static #party(p) {
+    const id = AuditClient.#clampId(p?.id);
+    if (!p || id === undefined) return undefined;
+    const name = AuditClient.#cut(p.name, AuditClient.LIMITS.name);
+    return { type: AuditClient.#cut(p.type, AuditClient.LIMITS.kind) ?? 'unknown', id, ...(name === undefined ? {} : { name }) };
   }
 
   /** @param {unknown} v */
   static #clampId(v) {
-    if (v === undefined || v === null || v === '') return undefined;
-    const id = String(v);
+    const id = AuditClient.#text(v);
     const max = AuditClient.LIMITS.id;
-    return id.length <= max ? id : `${id.slice(0, max - 17).replace(/[\uD800-\uDBFF]$/, '')}~${createHash('sha256').update(id).digest('hex').slice(0, 16)}`;
+    return id === undefined || id.length <= max ? id : `${AuditClient.#cut(id, max - 17)}~${createHash('sha256').update(id).digest('hex').slice(0, 16)}`;
+  }
+
+  /** A plain JSON copy (a bigint as its digits), so nothing that happens to the caller's object later can break a batch. @param {unknown} meta @returns {Record<string, unknown>|undefined} */
+  static #meta(meta) {
+    if (meta === undefined || meta === null) return undefined;
+    try {
+      return JSON.parse(JSON.stringify(meta, (_k, v) => (typeof v === 'bigint' ? String(v) : v)));
+    } catch {
+      return { metaRefused: 'NOT_SERIALIZABLE' };
+    }
   }
 
   /**
