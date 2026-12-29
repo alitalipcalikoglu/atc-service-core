@@ -22,6 +22,9 @@ import { TraceContext } from './trace-context.js';
  */
 export const SERVICE_CORE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
+/** Longest inbound `x-request-id` taken over (atc-audit's `requestId` limit). */
+export const MAX_REQUEST_ID = 128;
+
 /**
  * Reads a service's own `version` out of its `package.json` at the repository root — every
  * service has the identical `src/<file>.js` -> `../package.json` layout, so the caller just
@@ -36,9 +39,11 @@ export function readServiceVersion(importMetaUrl) {
 
 /**
  * The exact `requestIdHeader`/`genReqId`/`logger`/`loggerInstance` block every backend Fastify
- * consumer built by hand, confirmed identical (down to the exact `x-request-id` header name and
- * plain `randomUUID()` generator, no validation, no trust gating, no response echo — unchanged
- * from before this existed) across all 11 real adopters before this was written. Spread into the
+ * consumer built by hand. The inbound `x-request-id` is used when it is 1 to
+ * {@link MAX_REQUEST_ID} characters long (no trust gating, no response echo); a longer one is
+ * replaced by a fresh `randomUUID()`, because the id ends up in logs, outbound headers and audit
+ * events, and the audit service refuses a longer one: a caller must not be able to keep its own
+ * request out of the audit trail with an over-long header. Spread into the
  * `Fastify({...})` constructor call alongside whatever stays per-service (`trustProxy`,
  * `bodyLimit`, `ajv`, `https`).
  * @param {object} o
@@ -47,15 +52,19 @@ export function readServiceVersion(importMetaUrl) {
  * @param {string} [o.logLevel]
  * @param {string[]} [o.extraRedact] Additional `redact` paths beyond the universal
  *   `req.headers.authorization` — e.g. auth's own `req.headers["x-access-token"]`.
- * @returns {{ loggerInstance: import('fastify').FastifyBaseLogger|undefined, logger: object|undefined, requestIdHeader: string, genReqId: () => string }}
+ * @returns {{ loggerInstance: import('fastify').FastifyBaseLogger|undefined, logger: object|undefined, requestIdHeader: false, genReqId: (req: import('node:http').IncomingMessage) => string }}
  */
 export function requestOptions({ logger = null, logLevel = 'info', extraRedact = [] } = {}) {
   return {
     loggerInstance: logger ?? undefined,
     // Bounded standard output: a log reader that falls behind costs dropped lines, never unbounded memory (see LogStream).
     logger: logger ? undefined : { level: logLevel, redact: ['req.headers.authorization', ...extraRedact], stream: LogStream.stdout() },
-    requestIdHeader: 'x-request-id',
-    genReqId: () => randomUUID(),
+    // Read here rather than through Fastify's own `requestIdHeader`, which takes the header as it comes.
+    requestIdHeader: false,
+    genReqId: (req) => {
+      const id = req.headers['x-request-id'];
+      return typeof id === 'string' && id.length > 0 && id.length <= MAX_REQUEST_ID ? id : randomUUID();
+    },
   };
 }
 

@@ -31,7 +31,7 @@ test('every subpath resolves and exports its documented members', async () => {
   assert.ok(db.Database);
 
   const audit = await import('../src/audit-client.js');
-  assert.ok(audit.AuditClient && typeof audit.AuditClient.hook === 'function' && typeof audit.AuditClient.route === 'function');
+  assert.ok(audit.AuditClient && typeof audit.AuditClient.hook === 'function' && typeof audit.AuditClient.route === 'function' && typeof audit.AuditMetrics.lines === 'function');
 
   const auth = await import('../src/api-key-auth.js');
   assert.ok(auth.ApiKeyAuth && typeof auth.ApiKeyAuth.require === 'function' && typeof auth.ApiKeyAuth.assertScope === 'function');

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AuditClient } from '../src/audit-client.js';
+import { AuditClient, AuditMetrics } from '../src/audit-client.js';
 
 /** @param {{ status?: number, ok?: boolean, text?: string, throws?: boolean }[]} responses @returns {typeof fetch & { calls: { url: unknown, opts: unknown }[] }} */
 function fakeFetch(responses) {
@@ -12,7 +12,7 @@ function fakeFetch(responses) {
     const r = responses[Math.min(i, responses.length - 1)];
     i++;
     if (r.throws) throw new Error('network down');
-    return { ok: r.ok ?? (r.status ?? 200) < 400, status: r.status ?? 200, text: async () => r.text ?? '' };
+    return { ok: r.ok ?? ((r.status ?? 200) >= 200 && (r.status ?? 200) < 300), status: r.status ?? 200, text: async () => r.text ?? '' };
   };
   fn.calls = calls;
   return /** @type {any} */ (fn);
@@ -71,18 +71,13 @@ test('AuditClient: record buffers, flush sends a batch, hook records success/den
   assert.equal(/** @type {any} */ (fetch.calls[0].opts).headers.authorization, `Bearer ${'k'.repeat(32)}`);
 });
 
-test('AuditClient: 4xx (not 429) drops the batch permanently; network error and 429 keep it for retry', async () => {
-  const drop = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: fakeFetch([{ status: 400, text: 'bad' }]), sleep: async () => {} });
-  drop.record({ action: 'x' });
-  await drop.flush();
-  assert.equal(drop.buffer.length, 0, '4xx != 429 is dropped, not retried');
-  assert.equal(drop.stats.dropped, 1);
-
-  const retry = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: fakeFetch([{ throws: true }]), sleep: async () => {} });
-  retry.record({ action: 'x' });
-  await retry.flush();
-  assert.equal(retry.buffer.length, 1, 'network error is retried later, event stays buffered');
-  assert.equal(retry.stats.failed, 1);
+test('AuditClient: network error and 429 keep the batch for the next flush', async () => {
+  for (const answer of [{ throws: true }, { status: 429 }, { status: 503 }]) {
+    const retry = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: fakeFetch([answer]), sleep: async () => {} });
+    retry.record({ action: 'x' });
+    await retry.flush();
+    assert.deepEqual([retry.buffer.length, retry.stats.failed, retry.stats.dropped, retry.refusal], [1, 1, 0, null]);
+  }
 });
 
 test('AuditClient: buffer overflow drops the oldest event', () => {
@@ -178,12 +173,161 @@ test('AuditClient outbox mode: more pending rows than one batch drains in multip
   assert.deepEqual(firstBatchIds, ['id-0', 'id-1'], 'oldest rows first');
 });
 
-test('AuditClient: a 3xx is a misconfigured target and is dropped like a 4xx, not retried', async () => {
-  const f = fakeFetch([{ status: 301, ok: false, text: 'moved' }]);
-  const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: f, sleep: async () => {} });
-  c.record({ action: 'x' });
+test('AuditClient: 401, 403, 404, a redirect and a 400 from something else keep every event, in both modes, and show as a refusal', async () => {
+  for (const answer of [{ status: 401 }, { status: 403 }, { status: 404 }, { status: 301 }, { status: 308 }, { status: 400, text: '<html>The plain HTTP request was sent to HTTPS port</html>' }]) {
+    const f = fakeFetch([answer]);
+    /** @type {any[]} */ const errors = [];
+    const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: { warn() {}, error: (o, m) => errors.push([o, m]) }, fetch: f, sleep: async () => {} });
+    c.record({ action: 'x.a' });
+    c.record({ action: 'x.b' });
+    await c.flush();
+    assert.deepEqual([c.buffer.length, c.stats.dropped, c.stats.failed, f.calls.length, c.refusal?.status], [2, 0, 1, 1, answer.status], `${answer.status}: kept, not retried in this flush`);
+    assert.match(errors[0][1], /refuses this service.*keeping events/);
+    assert.equal(/** @type {any} */ (f.calls[0].opts).redirect, 'manual', 'a followed redirect would turn the POST into a GET');
+    assert.ok(AuditMetrics.lines(c).includes(`audit_forward_refused_status ${answer.status}`));
+
+    const outbox = new FakeOutbox();
+    outbox.insert('id-1', { action: 'x.a' });
+    const d = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: fakeFetch([answer]), sleep: async () => {}, outbox });
+    await d.flush();
+    assert.equal(outbox.rows[0].sentAt, null, 'an outbox row is never marked sent by a refusal');
+    assert.deepEqual(await d.drain({ timeoutMs: 60_000 }), { pending: 1, timedOut: false }, 'a drain does not wait for a refusing target');
+
+    // The key is fixed: everything is delivered and the refusal clears.
+    c.fetch = fakeFetch([{ status: 200 }]);
+    await c.flush();
+    assert.deepEqual([c.buffer.length, c.stats.sent, c.refusal], [0, 2, null]);
+    assert.ok(AuditMetrics.lines(c).includes('audit_forward_refused_status 0'));
+  }
+});
+
+test('AuditClient: after a refusal the timer backs off, doubling up to the cap', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_700_000_000_000 });
+  const f = fakeFetch([{ status: 401 }]);
+  const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, flushMs: 1_000, logger: nullLogger(), fetch: f, sleep: async () => {} });
+  c.record({ action: 'x.a' });
+  c.start();
+  const run = async (/** @type {number} */ seconds) => { for (let i = 0; i < seconds; i++) { t.mock.timers.tick(1_000); await new Promise((r) => { setImmediate(r); }); } };
+  await run(5);
+  assert.equal(f.calls.length, 1);
+  await run(2);
+  assert.equal(f.calls.length, 2, 'second try after 5 s');
+  await run(8);
+  assert.equal(f.calls.length, 2, 'the pause doubled');
+  await run(3_600);
+  assert.ok(f.calls.length >= 12 && f.calls.length <= 20, `at most one try per 5 min once capped, got ${f.calls.length}`);
+  assert.equal(c.buffer.length, 1);
+  await c.close();
+});
+
+/** A stand-in for atc-audit's batch endpoint: all or nothing, first bad event answered. @param {(e: any) => { status: number, code: string }|null} check */
+function auditService(check) {
+  /** @type {any[]} */ const stored = [];
+  /** @type {number[]} */ const sizes = [];
+  const fetch = /** @type {any} */ (async (/** @type {string} */ _u, /** @type {any} */ init) => {
+    const { events } = JSON.parse(init.body);
+    sizes.push(events.length);
+    for (const e of events) {
+      const bad = check(e);
+      if (bad) return new Response(JSON.stringify({ error: { code: bad.code, message: 'no' } }), { status: bad.status });
+    }
+    stored.push(...events);
+    return new Response('{}', { status: 201 });
+  });
+  return { fetch, stored, sizes };
+}
+
+test('AuditClient: a 400 or 413 costs only the bad event, in both modes', async () => {
+  for (const [status, code] of /** @type {const} */ ([[400, 'VALIDATION_FAILED'], [413, 'META_TOO_LARGE']])) {
+    const s = auditService((e) => (e.action === 'x.bad' ? { status, code } : null));
+    /** @type {any[]} */ const errors = [];
+    const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: { warn() {}, error: (o) => errors.push(o) }, fetch: s.fetch, sleep: async () => {} });
+    for (let i = 0; i < 50; i++) c.record({ action: i === 17 ? 'x.bad' : `x.e${i}` });
+    await c.flush();
+    assert.deepEqual([s.stored.length, c.stats.sent, c.stats.dropped, c.buffer.length], [49, 49, 1, 0]);
+    assert.equal(new Set(s.stored.map((e) => e.id)).size, 49, 'no part was sent twice');
+    assert.deepEqual([errors.length, errors[0].action, errors[0].status], [1, 'x.bad', status]);
+    assert.ok(s.sizes.length < 20, `halving, not one by one: ${s.sizes.length} requests`);
+
+    const outbox = new FakeOutbox();
+    for (let i = 0; i < 20; i++) outbox.insert(`row-${String(i).padStart(4, '0')}`, { action: i === 3 ? 'x.bad' : 'x.ok' });
+    const d = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: s.fetch, sleep: async () => {}, outbox });
+    await d.flush();
+    assert.deepEqual([d.stats.sent, d.stats.dropped, outbox.pending(100).length], [19, 1, 0]);
+  }
+});
+
+test('AuditClient: a refused meta is given up before the event is', async () => {
+  const s = auditService((e) => (e.meta?.big ? { status: 413, code: 'META_TOO_LARGE' } : null));
+  const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: s.fetch, sleep: async () => {} });
+  c.record({ action: 'x.a', actor: { type: 'apikey', id: 'shop' }, meta: { big: 'x'.repeat(100) } });
+  c.record({ action: 'x.b', meta: { n: 1 } });
   await c.flush();
-  assert.deepEqual([c.buffer.length, c.stats.dropped, f.calls.length], [0, 1, 1]);
+  assert.deepEqual(s.stored.map((e) => [e.action, e.meta]).sort(), [['x.a', { metaRefused: 'META_TOO_LARGE' }], ['x.b', { n: 1 }]]);
+  assert.deepEqual([c.stats.sent, c.stats.dropped], [2, 0]);
+});
+
+test('AuditClient: events older than the audit service accepts are delivered with their time in meta, cheaply, and hold up nothing', async () => {
+  const day = 86_400_000;
+  const s = auditService((e) => (e.at && Date.now() - Date.parse(e.at) > 7 * day ? { status: 400, code: 'TIMESTAMP_INVALID' } : null));
+  const outbox = new FakeOutbox();
+  const start = Date.now();
+  for (let i = 0; i < 400; i++) outbox.insert(`row-${String(i).padStart(4, '0')}`, { action: 'x.e', meta: { i } }, start - 10 * day + i * 36 * 60_000);
+  const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: s.fetch, sleep: async () => {}, outbox });
+  await c.flush();
+  assert.deepEqual([s.stored.length, c.stats.dropped, outbox.pending(1000).length], [400, 0, 0]);
+  for (const e of s.stored) {
+    const at = start - 10 * day + e.meta.i * 36 * 60_000;
+    assert.equal(e.at ?? e.meta.occurredAt, new Date(at).toISOString());
+    if (at > start - 7 * day + 60_000) assert.ok(e.at, 'an acceptable time stays where it belongs');
+  }
+  assert.ok(s.sizes.length < 40, `finds the accepted age by halving: ${s.sizes.length} requests`);
+});
+
+test('AuditClient: a corrupt outbox row is dropped alone', async () => {
+  const outbox = new FakeOutbox();
+  outbox.insert('row-0001', { action: 'x.a' });
+  outbox.rows[0].payload = '{not json';
+  outbox.insert('row-0002', { action: 'x.b' });
+  const s = auditService(() => null);
+  const c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch: s.fetch, sleep: async () => {}, outbox });
+  await c.flush();
+  assert.deepEqual([s.stored.map((e) => e.id), c.stats.dropped, outbox.pending(10).length], [['row-0002'], 1, 0]);
+});
+
+test('AuditClient: a buffer that overflows while a batch is on the wire loses no unsent event', async () => {
+  AuditClient.MAX_BUFFER = 4;
+  try {
+    /** @type {any[]} */ const stored = [];
+    /** @type {AuditClient} */ let c;
+    let first = true;
+    const fetch = /** @type {any} */ (async (/** @type {string} */ _u, /** @type {any} */ init) => {
+      stored.push(...JSON.parse(init.body).events);
+      if (first) { first = false; c.record({ action: 'x.e4' }); c.record({ action: 'x.e5' }); } // pushes e0 and e1, already in flight, out of the full buffer
+      return new Response('{}', { status: 201 });
+    });
+    c = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, batchSize: 2, logger: nullLogger(), fetch, sleep: async () => {} });
+    for (let i = 0; i < 4; i++) c.record({ action: `x.e${i}` });
+    await c.flush();
+    assert.deepEqual(stored.map((e) => e.action), ['x.e0', 'x.e1', 'x.e2', 'x.e3', 'x.e4', 'x.e5']);
+  } finally {
+    AuditClient.MAX_BUFFER = 5_000;
+  }
+});
+
+test('AuditClient.clamp: over-long and invalid fields are cut to what atc-audit accepts; distinct long ids stay distinct', () => {
+  const long = 'a'.repeat(200);
+  const e = AuditClient.clamp(/** @type {any} */ ({
+    id: 'aud_12345678', at: '2026-01-01T00:00:00.000Z', action: 'x.y', outcome: 'denied', extra: 'gone',
+    actor: { type: 'apikey', id: `${long}1`, name: 'n'.repeat(300), extra: 1 }, target: { type: 'subject', id: `${long}2` },
+    ip: 'unknown', userAgent: 'u'.repeat(600), requestId: 'r'.repeat(300), meta: { a: 1 },
+  }));
+  assert.deepEqual([e.actor?.id.length, e.actor?.name?.length, e.target?.id.length, e.userAgent?.length, e.requestId?.length, e.ip], [128, 200, 128, 512, 128, undefined]);
+  assert.notEqual(e.actor?.id, e.target?.id);
+  assert.deepEqual([Object.keys(e).includes('extra'), Object.keys(e.actor ?? {}).includes('extra'), e.meta], [false, false, { a: 1 }]);
+  const empty = AuditClient.clamp(/** @type {any} */ ({ action: 'x.y', actor: { type: 'user', id: '' }, target: null, ip: null, requestId: '', userAgent: null }));
+  assert.deepEqual(JSON.parse(JSON.stringify(empty)), { action: 'x.y' });
+  assert.equal(AuditClient.clamp({ action: 'x.y', ip: '2001:db8::1' }).ip, '2001:db8::1');
 });
 
 test('AuditClient.close: exactly one request per pending batch, no backoff, what fails stays behind', async () => {
@@ -233,4 +377,12 @@ test('AuditClient outbox mode: pendingCount uses count() when the outbox offers 
   assert.equal(c.pendingCount(), 3);
   assert.deepEqual(await c.drain({ timeoutMs: 1_000 }), { pending: 0, timedOut: false });
   assert.equal(f.calls.length, 3);
+});
+
+test('AuditMetrics: enabled flag, outcome counters, the pending gauge and the refusal status', () => {
+  const on = AuditMetrics.lines({ enabled: true, stats: { recorded: 5, sent: 3, dropped: 1, failed: 2 }, buffer: [1, 2], refusal: { status: 401 } });
+  for (const line of ['audit_forward_enabled 1', 'audit_forward_events_total{result="dropped"} 1', 'audit_forward_events_total{result="failed"} 2', 'audit_forward_pending 2', 'audit_forward_refused_status 401']) assert.ok(on.includes(line), line);
+  assert.ok(AuditMetrics.lines({ enabled: true, buffer: [1], backlog: 7 }).includes('audit_forward_pending 7'), 'an outbox backlog wins over the buffer');
+  const off = AuditMetrics.lines(undefined);
+  assert.ok(off.includes('audit_forward_enabled 0') && off.includes('audit_forward_events_total{result="recorded"} 0') && off.includes('audit_forward_refused_status 0'));
 });

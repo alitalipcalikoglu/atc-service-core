@@ -79,6 +79,12 @@ test('registerRequestContext + requestOptions, wired into a real Fastify app: re
   assert.equal(withId.json().reqId, 'custom-caller-id');
   assert.equal(withId.json().ctxRequestId, 'custom-caller-id', 'RequestContext sees the exact same request id Fastify resolved');
 
+  // An id longer than atc-audit accepts would keep the request out of the audit trail: replaced.
+  assert.equal((await app.inject({ method: 'GET', url: '/x', headers: { 'x-request-id': 'r'.repeat(128) } })).json().reqId, 'r'.repeat(128));
+  for (const bad of ['r'.repeat(129), '']) {
+    assert.match((await app.inject({ method: 'GET', url: '/x', headers: { 'x-request-id': bad } })).json().reqId, /^[0-9a-f-]{36}$/);
+  }
+
   // no inbound X-Request-Id: Fastify's own randomUUID() generator, unchanged.
   const noId = await app.inject({ method: 'GET', url: '/x' });
   assert.match(noId.json().reqId, /^[0-9a-f-]{36}$/);

@@ -1,10 +1,16 @@
+import { isIP } from 'node:net';
+import { createHash } from 'node:crypto';
 import { Ids } from './ids.js';
+
+export { AuditMetrics } from './audit-metrics.js';
 
 /**
  * @typedef {{ warn: (obj: object, msg?: string) => void, error: (obj: object, msg?: string) => void }} AuditLogger
  * @typedef {{ type: string, id: string, name?: string }} AuditParty
  * @typedef {{ action: string, outcome?: 'success'|'failure'|'denied', actor?: AuditParty, target?: AuditParty, ip?: string, userAgent?: string, requestId?: string, meta?: object }} AuditEvent
  * @typedef {{ action: string, target?: (request: import('fastify').FastifyRequest, body: any) => AuditParty|null|undefined, meta?: (request: import('fastify').FastifyRequest, body: any) => object|undefined }} AuditRouteConfig
+ * @typedef {AuditEvent & { id?: string, at?: string }} WireEvent  An event as it is posted.
+ * @typedef {{ key: unknown, event: WireEvent, bare?: boolean }} OutgoingEvent  `key`: the buffer entry or outbox row id it came from; `bare`: its meta was already given up.
  * @typedef {object} OutboxSource
  *   A durable outbox this client drains instead of its in-memory buffer — see the `outbox`
  *   constructor option. The caller owns the table and inserts rows itself, in the same DB
@@ -18,7 +24,9 @@ import { Ids } from './ids.js';
  * @property {(limit: number) => { id: string, at: number, payload: string }[]} pending
  *   Not-yet-sent rows, oldest first. `payload` is the `AuditEvent` fields (everything except `id`
  *   and `at`, which have their own columns) as a JSON string.
- * @property {(ids: string[]) => void} markSent Mark these ids delivered. Must be safe to call with
+ * @property {(ids: string[]) => void} markSent These ids are settled: delivered, or refused for good on
+ *   their own by the audit service (logged and counted as `dropped`). A target that refuses this
+ *   service as a whole (401, 403, 404, a redirect) never settles a row. Must be safe to call with
  *   ids already marked (a crash-and-retry can call it, or attempt to, more than once).
  * @property {() => void} [purge] Delete old sent rows per whatever retention window the caller
  *   configured; called once per flush tick. Optional — omit to keep every sent row forever.
@@ -41,9 +49,21 @@ import { Ids } from './ids.js';
  *   in-memory buffer. `record()` is not used in this mode — inserting is the caller's job, exactly
  *   because it needs to happen inside a transaction this client has no part of.
  *
- * Either mode: dropped with a log line, not retried forever, when the target rejects a batch
- * outright (3xx, or 4xx other than 429) or the in-memory buffer is full; with no target configured
- * every call is a no-op.
+ * What happens to a batch the target does not accept, in either mode:
+ *
+ * - **unreachable, 408, 425, 429, 5xx**: retried with backoff, then kept for the next flush.
+ * - **400, 413, 422 from the audit service**: some event in the batch is bad. The batch is halved until
+ *   the bad one stands alone, so the others are delivered. A lone event gets one more try without
+ *   what was refused: its `at` when it is outside the service's accepted range (the time moves to
+ *   `meta.occurredAt`), otherwise its `meta`. Refused again, it is dropped with an error line.
+ * - **anything else (401, 403, 404, a redirect, a 400 that does not come from the audit service)**: the
+ *   target is misconfigured or the key was rotated. Nothing is lost: the events stay, the timer
+ *   backs off from 5 s to 5 min, each attempt logs an error and {@link refusal} (metric
+ *   `audit_forward_refused_status`) stays set until a batch is accepted.
+ *
+ * The in-memory buffer is bounded: past `MAX_BUFFER` the oldest event is dropped, counted and logged.
+ * Over-long fields are cut to what the audit service accepts ({@link clamp}). With no target
+ * configured every call is a no-op.
  *
  * Shutdown: `drain({ timeoutMs })` keeps retrying with backoff until nothing is pending or the budget
  * is spent, then `close()` stops the timer and makes exactly one request per batch still pending, no
@@ -53,6 +73,11 @@ import { Ids } from './ids.js';
 export class AuditClient {
   static MAX_BUFFER = 5_000;
   static MAX_ATTEMPTS = 6;
+  /** Pause of the periodic flush after the target refused this service: doubles from the first to the second value. */
+  static REFUSED_BACKOFF_MS = 5_000;
+  static REFUSED_BACKOFF_CAP_MS = 300_000;
+  /** Field lengths atc-audit accepts (its `src/http/schemas.js`). */
+  static LIMITS = Object.freeze({ action: 120, kind: 32, id: 128, name: 200, ip: 45, userAgent: 512, requestId: 128 });
 
   /**
    * @param {object} o
@@ -80,6 +105,10 @@ export class AuditClient {
     this.timer = null;
     this.flushing = false;
     this.stats = { recorded: 0, sent: 0, dropped: 0, failed: 0 };
+    /** Set while the target refuses this service as a whole; null once a batch is accepted. @type {{ status: number, since: number, attempts: number, retryAt: number }|null} */
+    this.refusal = null;
+    /** Events pushed out of the full buffer since the last log line about it. */
+    this.overflow = 0;
   }
 
   get enabled() {
@@ -109,7 +138,8 @@ export class AuditClient {
     if (this.buffer.length >= AuditClient.MAX_BUFFER) {
       this.buffer.shift();
       this.stats.dropped++;
-      this.logger.warn({ buffered: this.buffer.length }, 'audit buffer full, dropping oldest event');
+      // One line for the first and then every thousandth: a full buffer under load must not flood the log.
+      if (this.overflow++ % 1_000 === 0) this.logger.warn({ buffered: this.buffer.length, droppedSoFar: this.overflow, refusedStatus: this.refusal?.status }, 'audit buffer full, dropping oldest events');
     }
     this.buffer.push({ id: Ids.create('aud'), at: new Date().toISOString(), ...e });
     this.stats.recorded++;
@@ -119,14 +149,18 @@ export class AuditClient {
   /** Periodic flushing; the timer never keeps the process alive. */
   start() {
     if (!this.target || this.timer) return;
-    this.timer = setInterval(() => { this.flush().catch(() => {}); }, this.flushMs);
+    this.timer = setInterval(() => {
+      if (this.refusal && Date.now() < this.refusal.retryAt) return;
+      this.flush().catch((err) => { this.logger.error({ err: err instanceof Error ? err.message : String(err) }, 'audit flush failed'); });
+    }, this.flushMs);
     this.timer.unref();
   }
 
   /**
    * Send everything pending, batch by batch — from the outbox table in outbox mode, from the
    * in-memory buffer otherwise. A batch that keeps failing stays for the next flush, in either mode.
-   * A concurrent flush (the timer firing while one runs) returns at once.
+   * A concurrent flush (the timer firing while one runs) returns at once. Only the timer waits out the
+   * pause after a refusal; calling this tries now.
    */
   async flush() {
     return this.#flushAll({});
@@ -142,7 +176,9 @@ export class AuditClient {
   /**
    * Shutdown step one: stop the timer and keep sending, with the normal backoff, until nothing is
    * pending or `timeoutMs` is spent. Awaitable and bounded, so a service can give the audit trail a
-   * budget (`AUDIT_DRAIN_MS`) that fits inside its `forceExitMs`. Returns what is still pending.
+   * budget (`AUDIT_DRAIN_MS`) that fits inside its `forceExitMs`. Returns what is still pending. A
+   * target that refuses this service ends the drain at once (`timedOut: false`, `pending` > 0): waiting
+   * cannot fix a wrong key or URL.
    * @param {{ timeoutMs?: number }} [o]
    * @returns {Promise<{ pending: number, timedOut: boolean }>}
    */
@@ -155,13 +191,14 @@ export class AuditClient {
       if (left <= 0) return { pending: this.pendingCount(), timedOut: true };
       if (this.flushing) { await this.sleep(Math.min(50, left)); continue; }
       await this.#flushAll({ deadline });
+      if (this.refusal) return { pending: this.pendingCount(), timedOut: false };
     }
     return { pending: 0, timedOut: false };
   }
 
   /**
-   * Shutdown step two: stop the timer and make exactly one request per pending batch, with no
-   * backoff, so the call ends within a few `timeoutMs` at most. What still fails is lost (buffer mode)
+   * Shutdown step two: stop the timer and make exactly one request per pending batch (more only
+   * to isolate a bad event), with no backoff, so the call ends within a few `timeoutMs` at most. What still fails is lost (buffer mode)
    * or stays in the outbox for the next start. Call `drain()` first when the events matter.
    */
   async close() {
@@ -182,44 +219,149 @@ export class AuditClient {
   /** @param {{ attempts?: number, deadline?: number }} o */
   async #flushAll(o) {
     if (!this.target || this.flushing) return;
-    if (this.outbox) return this.#flushOutbox(this.outbox, o);
-    if (this.buffer.length === 0) return;
     this.flushing = true;
     try {
-      while (this.buffer.length) {
-        const events = this.buffer.slice(0, this.batchSize);
-        const ok = await this.#send(events, o);
-        if (!ok) return;
-        this.buffer.splice(0, events.length);
-      }
+      if (this.outbox) await this.#flushOutbox(this.outbox, o);
+      else await this.#flushBuffer(o);
     } finally {
       this.flushing = false;
     }
+  }
+
+  /** @param {{ attempts?: number, deadline?: number }} o */
+  async #flushBuffer(o) {
+    const pass = { ...o, maxAgeMs: Infinity };
+    while (this.buffer.length && Date.now() < (o.deadline ?? Infinity)) {
+      const batch = this.buffer.slice(0, this.batchSize).map((e) => ({ key: e, event: AuditClient.clamp(e) }));
+      // By identity, not by position: a full buffer may have shifted its head out while the batch was on the wire.
+      if (!(await this.#deliver(batch, pass, (done) => this.#forget(new Set(done))))) return;
+    }
+  }
+
+  /** Remove settled events from the buffer, keeping its order. @param {Set<unknown>} done */
+  #forget(done) {
+    let kept = 0;
+    for (const e of this.buffer) if (!done.has(e)) this.buffer[kept++] = e;
+    this.buffer.length = kept;
   }
 
   /** @param {OutboxSource} outbox @param {{ attempts?: number, deadline?: number }} o */
   async #flushOutbox(outbox, o) {
-    this.flushing = true;
-    try {
-      outbox.purge?.();
-      for (;;) {
-        const rows = outbox.pending(this.batchSize);
-        if (rows.length === 0) return;
-        const events = rows.map((r) => ({ id: r.id, at: new Date(r.at).toISOString(), ...JSON.parse(r.payload) }));
-        const ok = await this.#send(events, o);
-        if (!ok) return;
-        outbox.markSent(rows.map((r) => r.id));
+    const pass = { ...o, maxAgeMs: Infinity };
+    outbox.purge?.();
+    while (Date.now() < (o.deadline ?? Infinity)) {
+      const rows = outbox.pending(this.batchSize);
+      if (rows.length === 0) return;
+      /** @type {OutgoingEvent[]} */
+      const batch = [];
+      for (const r of rows) {
+        try {
+          batch.push({ key: r.id, event: AuditClient.clamp({ ...JSON.parse(r.payload), id: r.id, at: new Date(r.at).toISOString() }) });
+        } catch (err) {
+          this.#drop(r.id, undefined, { err: err instanceof Error ? err.message : String(err) });
+          outbox.markSent([r.id]);
+        }
       }
-    } finally {
-      this.flushing = false;
+      if (batch.length && !(await this.#deliver(batch, pass, (done) => outbox.markSent(/** @type {string[]} */ (done))))) return;
     }
   }
 
   /**
-   * @param {object[]} events
+   * Send a batch; halve it when the audit service refuses its content, so one bad event costs only
+   * itself. `settle` is called for every part as soon as it is delivered or dropped, so a part that
+   * went through is never sent again when a later one has to wait.
+   * @param {OutgoingEvent[]} batch
+   * @param {{ attempts?: number, deadline?: number, maxAgeMs: number }} pass  `maxAgeMs`: the age the
+   *   service was seen to refuse in this flush; older events go out without their `at` straight away.
+   * @param {(keys: unknown[]) => void} settle
+   * @returns {Promise<boolean>} false: stop here, what is left waits for the next flush.
+   */
+  async #deliver(batch, pass, settle) {
+    const now = Date.now();
+    for (const o of batch) if (o.event.at !== undefined && now - Date.parse(o.event.at) >= pass.maxAgeMs) o.event = AuditClient.#undated(o.event);
+    const answer = await this.#send(batch.map((o) => o.event), pass);
+    if (answer === 'later') return false;
+    if (answer === 'sent') {
+      this.stats.sent += batch.length;
+      settle(batch.map((o) => o.key));
+      return true;
+    }
+    if (batch.length > 1) {
+      const half = Math.ceil(batch.length / 2);
+      const parts = [batch.slice(0, half), batch.slice(half)];
+      // Newer half first when the times are refused: that finds the accepted age in a few steps, and
+      // `maxAgeMs` then covers every older event without asking again.
+      if (answer.code === 'TIMESTAMP_INVALID') parts.reverse();
+      for (const part of parts) {
+        if (Date.now() >= (pass.deadline ?? Infinity) || !(await this.#deliver(part, pass, settle))) return false;
+      }
+      return true;
+    }
+    const [one] = batch;
+    if (answer.code === 'TIMESTAMP_INVALID' && one.event.at !== undefined) {
+      pass.maxAgeMs = Math.min(pass.maxAgeMs, Math.max(0, now - Date.parse(one.event.at)));
+      one.event = AuditClient.#undated(one.event);
+      return this.#deliver(batch, pass, settle);
+    }
+    if (one.event.meta !== undefined && !one.bare) {
+      this.logger.warn({ id: one.event.id, action: one.event.action, status: answer.status, code: answer.code }, 'audit event refused, sending it without its meta');
+      one.bare = true;
+      const { occurredAt } = /** @type {{ occurredAt?: string }} */ (one.event.meta);
+      one.event = { ...one.event, meta: { metaRefused: answer.code || String(answer.status), ...(occurredAt === undefined ? {} : { occurredAt }) } };
+      return this.#deliver(batch, pass, settle);
+    }
+    this.#drop(String(one.event.id), one.event.action, { status: answer.status, body: answer.body });
+    settle([one.key]);
+    return true;
+  }
+
+  /** @param {string} id @param {string|undefined} action @param {object} why */
+  #drop(id, action, why) {
+    this.stats.dropped++;
+    this.logger.error({ id, action, ...why }, 'audit event rejected, dropping it');
+  }
+
+  /** The event without its `at` (the audit service then stamps it on arrival); the time it happened moves to `meta.occurredAt`. @param {WireEvent} e @returns {WireEvent} */
+  static #undated({ at, ...e }) {
+    return { ...e, meta: { ...e.meta, occurredAt: at } };
+  }
+
+  /**
+   * The event as the audit service accepts it: known fields only, over-long ones cut, empty ones left
+   * out, an `ip` that is not an address left out. An actor or target id over the limit keeps its
+   * start plus a hash of the whole, so two long ids never become the same one.
+   * @param {AuditEvent & { id?: string, at?: string }} e
+   * @returns {WireEvent}
+   */
+  static clamp(e) {
+    const L = AuditClient.LIMITS;
+    const cut = (/** @type {unknown} */ v, /** @type {number} */ max) => (v === undefined || v === null || v === '' ? undefined : String(v).slice(0, max).replace(/[\uD800-\uDBFF]$/, ''));
+    const party = (/** @type {AuditParty|null|undefined} */ p) => {
+      const id = p ? AuditClient.#clampId(p.id) : undefined;
+      return p && id !== undefined ? { type: /** @type {string} */ (cut(p.type, L.kind)), id, name: cut(p.name, L.name) } : undefined;
+    };
+    const ip = e.ip && e.ip.length <= L.ip && isIP(e.ip) ? e.ip : undefined;
+    return {
+      id: e.id, at: e.at, action: String(e.action).slice(0, L.action), outcome: e.outcome ?? undefined, actor: party(e.actor), target: party(e.target),
+      ip, userAgent: cut(e.userAgent, L.userAgent), requestId: cut(e.requestId, L.requestId), meta: e.meta ?? undefined,
+    };
+  }
+
+  /** @param {unknown} v */
+  static #clampId(v) {
+    if (v === undefined || v === null || v === '') return undefined;
+    const id = String(v);
+    const max = AuditClient.LIMITS.id;
+    return id.length <= max ? id : `${id.slice(0, max - 17).replace(/[\uD800-\uDBFF]$/, '')}~${createHash('sha256').update(id).digest('hex').slice(0, 16)}`;
+  }
+
+  /**
+   * One request with its retries.
+   * @param {WireEvent[]} events
    * @param {{ attempts?: number, deadline?: number }} [o] `attempts` caps the tries (default `MAX_ATTEMPTS`);
    *   `deadline` (epoch ms) stops before a backoff sleep that would overrun it.
-   * @returns {Promise<boolean>} true when accepted or dropped for good; false to retry later.
+   * @returns {Promise<'sent'|'later'|{ status: number, code: string, body: string }>} `later`: keep the
+   *   events (unreachable, or the target refuses this service); an object: the audit service refuses the content.
    */
   async #send(events, { attempts = AuditClient.MAX_ATTEMPTS, deadline = Infinity } = {}) {
     const target = /** @type {{ url: string, apiKey: string }} */ (this.target);
@@ -229,26 +371,61 @@ export class AuditClient {
         if (Date.now() + wait > deadline) break;
         await this.sleep(wait);
       }
+      /** @type {string} */
+      let failure;
       try {
         const res = await this.fetch(`${target.url}/v1/events/batch`, {
           method: 'POST',
           headers: { authorization: `Bearer ${target.apiKey}`, 'content-type': 'application/json' },
           body: JSON.stringify({ events }),
+          // Never followed: a 301/302 turns the POST into a GET, whose 200 would count as delivered.
+          redirect: 'manual',
           signal: AbortSignal.timeout(this.timeoutMs),
         });
-        if (res.ok) { this.stats.sent += events.length; return true; }
-        // A redirect is a misconfigured target (fetch follows the safe ones itself); retrying it cannot help.
-        if ((res.status >= 300 && res.status < 400) || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
-          this.logger.error({ status: res.status, body: (await res.text()).slice(0, 300), events: events.length }, 'audit batch rejected, dropping');
-          this.stats.dropped += events.length;
-          return true;
+        const { status } = res;
+        if (res.ok) {
+          if (this.refusal) this.logger.warn({ status: this.refusal.status, refusedForMs: Date.now() - this.refusal.since }, 'audit target accepts events again');
+          this.refusal = null;
+          this.overflow = 0;
+          await res.body?.cancel().catch(() => {});
+          return 'sent';
+        }
+        const body = await res.text().catch(() => '');
+        if (status >= 500 || status === 408 || status === 425 || status === 429) {
+          failure = `audit service responded ${status}`;
+        } else {
+          const code = AuditClient.#errorCode(body);
+          // A proxy in front answers 413 in its own words; a 400 without the platform's error envelope is not the audit service talking.
+          if (status === 413 || ((status === 400 || status === 422) && code)) return { status, code, body: body.slice(0, 300) };
+          this.#refused(status, body, events.length);
+          return 'later';
         }
       } catch (err) {
-        if (attempt === attempts - 1) this.logger.warn({ err: err instanceof Error ? err.message : String(err), events: events.length }, 'audit service unreachable, keeping events for the next flush');
+        failure = err instanceof Error ? err.message : String(err);
       }
+      if (attempt === attempts - 1) this.logger.warn({ err: failure, events: events.length }, 'audit service unreachable, keeping events for the next flush');
     }
     this.stats.failed++;
-    return false;
+    return 'later';
+  }
+
+  /** The platform's `{ error: { code } }`, or '' when the body is something else. @param {string} body */
+  static #errorCode(body) {
+    try {
+      const code = JSON.parse(body)?.error?.code;
+      return typeof code === 'string' ? code : '';
+    } catch {
+      return '';
+    }
+  }
+
+  /** The target refuses this service, not an event: keep everything and pause the timer. @param {number} status @param {string} body @param {number} events */
+  #refused(status, body, events) {
+    const attempts = (this.refusal?.attempts ?? 0) + 1;
+    const wait = Math.min(AuditClient.REFUSED_BACKOFF_CAP_MS, AuditClient.REFUSED_BACKOFF_MS * 2 ** (attempts - 1));
+    this.refusal = { status, since: this.refusal?.since ?? Date.now(), attempts, retryAt: Date.now() + wait };
+    this.stats.failed++;
+    this.logger.error({ status, body: body.slice(0, 300), events, attempts, retryInMs: wait }, 'audit target refuses this service (check AUDIT_URL and AUDIT_API_KEY), keeping events');
   }
 
   /**
@@ -278,7 +455,7 @@ export class AuditClient {
           actor: keyId ? { type: 'apikey', id: String(keyId) } : undefined,
           target,
           ip: request.ip,
-          userAgent: typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'].slice(0, 512) : undefined,
+          userAgent: typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : undefined,
           requestId: String(request.id),
           meta: status < 400 ? cfg.meta?.(request, body) : undefined,
         });
