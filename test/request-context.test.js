@@ -66,8 +66,8 @@ function captureLogger() {
 
 test('registerRequestContext + requestOptions, wired into a real Fastify app: request-id compatibility, trusted/untrusted traceparent, log binding', async () => {
   const { lines, logger } = captureLogger();
-  const app = Fastify({ ...requestOptions({ trustProxyHops: 1, logLevel: 'info' }), logger });
-  registerRequestContext(app, { trustProxyHops: 1 });
+  const app = Fastify({ ...requestOptions({ trustedProxies: ['127.0.0.1'], logLevel: 'info' }), logger });
+  registerRequestContext(app, { trustedProxies: ['127.0.0.1'] });
   app.get('/x', async (request) => {
     const ctx = RequestContext.get();
     request.log.info('handler reached');
@@ -124,9 +124,9 @@ test('registerRequestContext + requestOptions, wired into a real Fastify app: re
   await app.close();
 });
 
-test('registerRequestContext: untrusted (trustProxyHops: 0) never honours an inbound traceparent, even a well-formed one', async () => {
-  const app = Fastify({ ...requestOptions({ trustProxyHops: 0 }), logger: false });
-  registerRequestContext(app, { trustProxyHops: 0 });
+test('registerRequestContext: untrusted (trustedProxies: []) never honours an inbound traceparent, even a well-formed one', async () => {
+  const app = Fastify({ ...requestOptions({ trustedProxies: [] }), logger: false });
+  registerRequestContext(app, { trustedProxies: [] });
   app.get('/x', async () => {
     const ctx = RequestContext.get();
     return { traceId: ctx?.traceId, parentSpanId: ctx?.parentSpanId };
@@ -139,6 +139,6 @@ test('registerRequestContext: untrusted (trustProxyHops: 0) never honours an inb
 });
 
 test('requestOptions: extraRedact is additive to the universal req.headers.authorization redaction', () => {
-  const opts = requestOptions({ trustProxyHops: 0, extraRedact: ['req.headers["x-access-token"]'] });
+  const opts = requestOptions({ trustedProxies: [], extraRedact: ['req.headers["x-access-token"]'] });
   assert.deepEqual(/** @type {any} */ (opts.logger)?.redact, ['req.headers.authorization', 'req.headers["x-access-token"]']);
 });

@@ -1,4 +1,4 @@
-import { ProxyChain } from './proxy-chain.js';
+import { ProxyChain, ProxyListError } from './proxy-chain.js';
 
 /**
  * Shared configuration primitives: a typed reader over `process.env`, the `ConfigError` every
@@ -252,15 +252,24 @@ export function parseTarget(r) {
 }
 
 /**
- * `TRUST_PROXY_HOPS`: how many reverse proxies stand in front of this service (0 = none, the
- * default), the one switch every service of the platform uses to find the client address (see
- * `ProxyChain`). The boolean `TRUST_PROXY` it replaced believed whatever the client wrote, so a value
- * left behind stops the start instead of being ignored.
+ * `TRUSTED_PROXIES`: addresses and CIDR ranges of the reverse proxies whose forwarding headers count,
+ * comma separated (empty = none, the default), the one switch every service of the platform uses to
+ * find the client address (see `ProxyChain`). Returns the list in canonical spelling. `TRUST_PROXY` and
+ * `TRUST_PROXY_HOPS`, which it replaced, believed any peer, so a value left behind stops the start
+ * instead of being ignored.
  * @param {EnvReader} r
+ * @returns {string[]}
  */
-export function parseTrustProxyHops(r) {
-  if (r.optional('TRUST_PROXY') !== '') throw new ConfigError('TRUST_PROXY is no longer supported: remove it and set TRUST_PROXY_HOPS to the number of reverse proxies in front of this service (0 = none)');
-  return r.integer('TRUST_PROXY_HOPS', 0, { min: 0, max: ProxyChain.MAX_HOPS });
+export function parseTrustedProxies(r) {
+  for (const old of ['TRUST_PROXY', 'TRUST_PROXY_HOPS']) {
+    if (r.optional(old) !== '') throw new ConfigError(`${old} is no longer supported: remove it and set TRUSTED_PROXIES to the addresses or CIDR ranges of the reverse proxies in front of this service (empty = none)`);
+  }
+  try {
+    return new ProxyChain(r.list('TRUSTED_PROXIES')).trustedProxies;
+  } catch (err) {
+    if (err instanceof ProxyListError) throw new ConfigError(`TRUSTED_PROXIES: ${err.message}`);
+    throw err;
+  }
 }
 
 /**

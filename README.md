@@ -30,14 +30,14 @@ Each is a separate `exports` subpath so a service only pulls in what it uses. "A
 
 | Import | Contents | Adopters |
 |---|---|---|
-| `@atc-web/atc-service-core/config` | `EnvReader` (`optional`/`required`/`integer`/`boolean`/`list`, `port` — 1..65535, `0` only with `ALLOW_EPHEMERAL_PORT=true` for tests — `url` — `https:` only, `http:` with `ALLOW_INSECURE_URLS=true` for a local install — `enum` (one of a fixed set of words) and `duration` (milliseconds, or `30s`/`5m`/`12h`/`7d`)), `ConfigError`, `parseApiKeys`, `parseAudit`, `parseTarget`, `parseTrustProxyHops` (`TRUST_PROXY_HOPS`, see "Client address behind proxies"), `parseActors` (`ACTOR_KEYS` + `ACTOR_SIGNING_KEY`, see "Acting for a person") | every service |
+| `@atc-web/atc-service-core/config` | `EnvReader` (`optional`/`required`/`integer`/`boolean`/`list`, `port` — 1..65535, `0` only with `ALLOW_EPHEMERAL_PORT=true` for tests — `url` — `https:` only, `http:` with `ALLOW_INSECURE_URLS=true` for a local install — `enum` (one of a fixed set of words) and `duration` (milliseconds, or `30s`/`5m`/`12h`/`7d`)), `ConfigError`, `parseApiKeys`, `parseAudit`, `parseTarget`, `parseTrustedProxies` (`TRUSTED_PROXIES`, see "Client address behind proxies"), `parseActors` (`ACTOR_KEYS` + `ACTOR_SIGNING_KEY`, see "Acting for a person") | every service |
 | `@atc-web/atc-service-core/db` | `Database` (subclass with your own `static MIGRATIONS`; ordered, transactional, tracked in `schema_migrations`, pre-migration snapshot with retention (`keepBackups`, default 3; `Database.listBackups(path)`), forward-version guard, `inTransaction`, idempotent `close()` — see below) | every service |
 | `@atc-web/atc-service-core/audit` | `AuditClient` — buffered/batched mode (fail-safe forwarding to the audit service) for most services, or outbox mode (`{ outbox }`) for a service with a durability requirement on the event itself; shutdown is `drain({ timeoutMs })` (bounded retries) then `close()` (one request per pending batch, no backoff), `pendingCount()` says what is left — see "Shutdown order" below. What happens to events the target does not accept: "AuditClient: refused events". `AuditMetrics.lines(audit)` gives the `audit_forward_*` Prometheus lines every service's `/metrics` carries | every backend service (not audit itself) |
 | `@atc-web/atc-service-core/auth` | `ApiKeyAuth` (bearer key auth; decoration shape is an option; the role scheme is `ROLES` = `read\|write\|readwrite\|admin` with the `GRANTS` lattice as the default of `require()`, registered as `preValidation`; optional key expiry `…@YYYY-MM-DD`, last-use tracking, `describe()` and `metricLines()` without secrets) | every backend service (not console — session+TOTP admin auth, no API keys) |
 | `@atc-web/atc-service-core/actor` | `Actor` (who a request is attributed to; refuses a key that acts for people without a proven person), `ActorToken` (signs and verifies `X-Actor-Signature`), `ActorError` — see "Acting for a person" | content, export, flags, render (verify), console (sign) |
-| `@atc-web/atc-service-core/proxy-chain` | `ProxyChain` — the client address behind a known number of proxies; applied by `requestOptions`, used directly by a caller without Fastify — see "Client address behind proxies" | every service through `./fastify`, console directly |
+| `@atc-web/atc-service-core/proxy-chain` | `ProxyChain` — the client address behind the proxies named in `TRUSTED_PROXIES`; applied by `requestOptions`, used directly by a caller without Fastify — see "Client address behind proxies" | every service through `./fastify`, console directly |
 | `@atc-web/atc-service-core/lifecycle` | `Lifecycle.install(...)` — signal handling, ordered shutdown steps, force-exit; SIGTERM/SIGINT exit 0 after the steps, an unhandled rejection runs the same steps and exits 1 (see "Shutdown order") | every service |
-| `@atc-web/atc-service-core/fastify` | `jsonParser`, `createErrorHandler`, `registerProbes`, `metricsText`, `registerInfo`/`readServiceVersion`/`SERVICE_CORE_VERSION` (Stage 7: `/v1/info`); `requestOptions`/`registerRequestContext` (both need `trustProxyHops`; Phase 5: the shared request-id/logger/`trustProxy` block — an inbound `x-request-id` of 1 to 128 characters is taken over, a longer one is replaced by a fresh UUID — and the per-request `RequestContext` + trace-aware log binding; the logger writes to standard output through `LogStream`, a buffer bounded at 4 MiB — see "Log output") | every service (including console, via `registerInfo` directly — see below) |
+| `@atc-web/atc-service-core/fastify` | `jsonParser`, `createErrorHandler`, `registerProbes`, `metricsText`, `registerInfo`/`readServiceVersion`/`SERVICE_CORE_VERSION` (Stage 7: `/v1/info`); `requestOptions`/`registerRequestContext` (both need `trustedProxies`; Phase 5: the shared request-id/logger/`trustProxy` block — an inbound `x-request-id` of 1 to 128 characters is taken over, a longer one is replaced by a fresh UUID — and the per-request `RequestContext` + trace-aware log binding; the logger writes to standard output through `LogStream`, a buffer bounded at 4 MiB — see "Log output") | every service (including console, via `registerInfo` directly — see below) |
 | `@atc-web/atc-service-core/http` | `HttpCaller`, `CallError`, `NetGuard`, `NetGuardError`, `Signer` (`t=<unix>,v2=<hex>` over `METHOD\npath\nbody`; the request scope is required and `v2` is the only tag produced or accepted, so a captured signature cannot be replayed against another route). `CallError` carries `statusCode` (`504` timeout, `502` otherwise) and keeps the upstream's status as `httpStatus`; `NetGuardError` carries `statusCode` `422` (target refused), `502` (transient DNS failure), `504` (`TIMEOUT`: the lookup outlived the caller's deadline) or `499` (`ABORTED`: the caller gave up). `NetGuard.resolve(url, { signal })` races the DNS lookup against the signal, so a resolver that never answers cannot outlast the caller's budget. Link-local and cloud metadata addresses (`NetGuard.isMetadataAddress`) are refused with `PRIVATE_ADDRESS` even with `allowPrivate`: in `check()`, for every address a name resolves to, and by `HttpCaller.send` on every connection | 2 services (scheduler, webhook-out — the only two services that make caller-supplied outbound HTTP calls) |
 | `@atc-web/atc-service-core/secrets` | `SecretBox` — AES-256-GCM sealing of a small secret at rest, versioned format (`v1.` single-key; `v2.` embeds a `keyId` for a caller managing more than one key — e.g. rotation), key supplied by the caller (never stored in the database); `open()` throws on anything that is not a sealed value, plaintext included | 2 services (webhook-out on `v1.`, console on `v2.` — its own `TotpKeyring` builds the current/previous rotation logic on top; this stays a single-key primitive) |
 | `@atc-web/atc-service-core/trace` | `TraceContext` — W3C `traceparent` subset parse/generate, mirroring `atc-gateway/src/trace-context.js`'s convention exactly (source of truth; gateway itself has no dependency on this package) | every backend service (every backend consumer; not console, which imports it indirectly via `./request-context`) |
@@ -55,24 +55,54 @@ Every module's own JSDoc explains the exact contract and which per-service behav
 
 ## Client address behind proxies
 
-`TRUST_PROXY_HOPS` is the number of reverse proxies in front of a service: `0` (default) none, `1` one load balancer or the gateway, `2` a CDN in front of that. Every proxy appends the address it accepted the connection from to `X-Forwarded-For`, so only the last `TRUST_PROXY_HOPS` entries are evidence and the client is the one the outermost trusted proxy appended:
+`TRUSTED_PROXIES` lists the reverse proxies whose forwarding headers count: addresses and CIDR ranges, IPv4 and IPv6, comma separated. Empty (the default) means none. Every proxy appends the address it accepted the connection from to `X-Forwarded-For`, so an entry is evidence only when a listed proxy wrote it. The socket peer must be listed; from there the header is read right to left over listed addresses, and the first one that is not listed is the client:
 
 ```
-TRUST_PROXY_HOPS=2
-X-Forwarded-For: 6.6.6.6, 203.0.113.9, 198.51.100.2      (client wrote 6.6.6.6, CDN appended 203.0.113.9, load balancer 198.51.100.2)
+TRUSTED_PROXIES=10.0.0.5,198.51.100.0/24
+socket peer      10.0.0.5                                 (listed)
+X-Forwarded-For: 6.6.6.6, 203.0.113.9, 198.51.100.2       (client wrote 6.6.6.6, CDN appended 203.0.113.9, load balancer 198.51.100.2)
 request.ip       203.0.113.9
 ```
 
-A header with fewer entries than hops, or with something other than an address among the trusted ones, did not come through that chain: the socket address is the client, and `X-Forwarded-Host`/`-Proto` of that request are ignored too. A count cannot prove that a request passed the proxies, so the port must be reachable through them only. Setting it too high lets clients choose their address; too low makes them share the proxy's.
+| Request | Client address | `X-Forwarded-Host`, `-Proto` |
+|---|---|---|
+| peer not listed, whatever its headers say | socket address | ignored |
+| peer listed, last entry is an address | first unlisted entry from the right; the leftmost when all are listed; an entry that is no address ends the walk | the last value counts |
+| peer listed, no header or its last entry is no address | socket address | ignored |
+
+So a service that is reachable directly and through the gateway needs no special case: a direct caller is its own address, a forwarded one is the client the gateway saw. A `traceparent` is continued for a listed peer only.
+
+An entry that is not an address or range stops the start, and so do a range with host bits set (`10.0.0.5/24`), one wider than `/8` (IPv4) or `/7` (IPv6), and the unspecified address. IPv4-mapped IPv6 (`::ffff:10.0.0.5`) is the IPv4 address, on both sides of the comparison. Host names are refused, not resolved: an answer that changes, or that somebody changes, would move the trust boundary of a running process.
+
+**List proxies only, never a range clients connect from**: a listed address can name any client. What to write:
+
+- Same host (PM2): `127.0.0.1,::1`.
+- Separate hosts: the address the gateway connects from, for example `10.0.0.5`.
+- A Docker Compose network: give the gateway a fixed address and list that one. Container addresses otherwise change with every start.
+
+  ```yaml
+  networks:
+    default:
+      ipam: { config: [{ subnet: 172.30.0.0/24 }] }
+  services:
+    atc-gateway:
+      networks: { default: { ipv4_address: 172.30.0.10 } }
+    atc-auth:
+      environment: { TRUSTED_PROXIES: 172.30.0.10 }
+  ```
+
+  Listing the whole subnet (`172.30.0.0/24`) is right only for a service that publishes no port. Connections to a published port can arrive from the network's bridge gateway (`172.30.0.1`, inside the subnet), so any outside caller could then name its own address.
+- A reverse proxy on the Docker host in front of the gateway container: the gateway sees the bridge gateway, `TRUSTED_PROXIES=172.30.0.1`. Publish the port on loopback only (`127.0.0.1:3000:3000`), or outside callers arrive from the same address.
+- A CDN: the ranges it publishes, on the outermost proxy.
 
 ```js
-trustProxyHops: parseTrustProxyHops(r),                                  // config; a leftover TRUST_PROXY is a ConfigError
-Fastify({ ...requestOptions({ trustProxyHops, logger, logLevel }), … }); // sets trustProxy; do not set it again
-registerRequestContext(app, { trustProxyHops });
-ProxyChain.clientAddress(headers.get('x-forwarded-for'), socketAddress, trustProxyHops); // without Fastify
+trustedProxies: parseTrustedProxies(r),                                  // string[]; a leftover TRUST_PROXY or TRUST_PROXY_HOPS is a ConfigError
+Fastify({ ...requestOptions({ trustedProxies, logger, logLevel }), … }); // sets trustProxy; do not set it again
+registerRequestContext(app, { trustedProxies });
+new ProxyChain(trustedProxies).clientAddress(headers.get('x-forwarded-for'), socketAddress); // without Fastify
 ```
 
-Unlike numbers in other software, Fastify's own numeric `trustProxy` trusts nobody (it cannot see how long the header is); `requestOptions` passes a function and cuts the forwarding headers down to the trusted part before anything reads them.
+`requestOptions` cuts the forwarding headers down to the vouched part before anything reads them. atc-gateway has its own copy of the rules; both suites run the same table, `test/fixtures/proxy-cases.json`.
 
 ## Acting for a person
 

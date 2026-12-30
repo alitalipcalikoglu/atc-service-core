@@ -26,7 +26,7 @@ test('every subpath resolves and exports its documented members', async () => {
   assert.equal(typeof config.parseApiKeys, 'function');
   assert.equal(typeof config.parseAudit, 'function');
   assert.equal(typeof config.parseTarget, 'function');
-  assert.equal(typeof config.parseTrustProxyHops, 'function');
+  assert.equal(typeof config.parseTrustedProxies, 'function');
   assert.equal(typeof config.parseActors, 'function');
 
   const db = await import('../src/db.js');
