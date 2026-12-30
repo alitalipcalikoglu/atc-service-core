@@ -7,8 +7,8 @@
  */
 export class AuditMetrics {
   /**
-   * @param {{ enabled?: boolean, stats?: { recorded: number, sent: number, dropped: number, failed: number }, refusal?: { status: number }|null, buffer?: unknown[], backlog?: number }|undefined|null} audit
-   *   An {@link import('./audit-client.js').AuditClient}, or an object with the same fields; `backlog` (an outbox's row count) wins over the buffer length.
+   * @param {{ enabled?: boolean, stats?: { recorded: number, sent: number, dropped: number, failed: number }, refusal?: { status: number }|null, buffer?: unknown[], pendingCount?: () => number }|undefined|null} audit
+   *   An {@link import('./audit-client.js').AuditClient}, or an object with the same fields; `pendingCount()` (in outbox mode the rows waiting in the table) wins over the buffer length.
    * @returns {string[]}
    */
   static lines(audit) {
@@ -22,7 +22,7 @@ export class AuditMetrics {
       ...(/** @type {const} */ (['recorded', 'sent', 'dropped', 'failed'])).map((r) => `audit_forward_events_total{result="${r}"} ${s[r]}`),
       '# HELP audit_forward_pending Audit events waiting to be delivered.',
       '# TYPE audit_forward_pending gauge',
-      `audit_forward_pending ${audit?.backlog ?? audit?.buffer?.length ?? 0}`,
+      `audit_forward_pending ${audit?.pendingCount?.() ?? audit?.buffer?.length ?? 0}`,
       '# HELP audit_forward_refused_status HTTP status with which the audit target currently refuses this service (bad key, wrong URL, redirect); 0 = not refused. Events are kept meanwhile.',
       '# TYPE audit_forward_refused_status gauge',
       `audit_forward_refused_status ${audit?.refusal?.status ?? 0}`,

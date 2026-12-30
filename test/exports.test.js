@@ -17,7 +17,7 @@ test('package.json declares the exact subpaths this package actually has real ad
   // needing it, so it shipped speculative and was cut. This time it has concrete adopters (all 11
   // backend Fastify consumers plus console), driven by a real audit finding with tested trust
   // semantics, not speculative infrastructure.
-  assert.deepEqual(Object.keys(pkg.exports).sort(), ['./actor', './audit', './auth', './config', './db', './fastify', './http', './lifecycle', './log', './log-fields', './secrets', './trace', './request-context', './idempotency', './ids', './pagination', './service-client', './proxy-chain'].sort());
+  assert.deepEqual(Object.keys(pkg.exports).sort(), ['./actor', './audit', './auth', './config', './db', './fastify', './http', './lifecycle', './log', './log-fields', './secrets', './trace', './request-context', './idempotency', './ids', './pagination', './service-client', './proxy-chain', './events', './outbox'].sort());
 });
 
 test('every subpath resolves and exports its documented members', async () => {
@@ -33,13 +33,13 @@ test('every subpath resolves and exports its documented members', async () => {
   assert.ok(db.Database);
 
   const audit = await import('../src/audit-client.js');
-  assert.ok(audit.AuditClient && typeof audit.AuditClient.hook === 'function' && typeof audit.AuditClient.route === 'function' && typeof audit.AuditMetrics.lines === 'function');
+  assert.ok(audit.AuditClient && typeof audit.AuditClient.hook === 'function' && typeof audit.AuditClient.route === 'function' && typeof audit.AuditMetrics.lines === 'function' && audit.AuditOutbox);
 
   const auth = await import('../src/api-key-auth.js');
   assert.ok(auth.ApiKeyAuth && typeof auth.ApiKeyAuth.require === 'function' && typeof auth.ApiKeyAuth.assertScope === 'function');
 
   const http = await import('../src/http.js');
-  assert.ok(http.HttpCaller && http.CallError && http.NetGuard && http.NetGuardError && http.Signer);
+  assert.ok(http.HttpCaller && http.CallError && http.NetGuard && http.NetGuardError && http.Signer && http.OutboundCall && http.ResponseBody && http.ResponseTooLargeError);
 
   const lifecycle = await import('../src/lifecycle.js');
   assert.ok(lifecycle.Lifecycle && typeof lifecycle.Lifecycle.install === 'function');
@@ -71,6 +71,12 @@ test('every subpath resolves and exports its documented members', async () => {
 
   const serviceClient = await import('../src/service-client.js');
   assert.ok(serviceClient.ServiceClient && serviceClient.ServiceClientError);
+
+  const events = await import('../src/event-publisher.js');
+  assert.ok(events.EventPublisher && events.WebhookOutClient && typeof events.WebhookOutClient.parseEnv === 'function');
+
+  const outbox = await import('../src/outbox.js');
+  assert.ok(outbox.Outbox);
 
   const actor = await import('../src/actor.js');
   assert.ok(actor.Actor && actor.ActorError && actor.ActorToken);

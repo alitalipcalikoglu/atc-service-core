@@ -382,7 +382,7 @@ test('AuditClient outbox mode: pendingCount uses count() when the outbox offers 
 test('AuditMetrics: enabled flag, outcome counters, the pending gauge and the refusal status', () => {
   const on = AuditMetrics.lines({ enabled: true, stats: { recorded: 5, sent: 3, dropped: 1, failed: 2 }, buffer: [1, 2], refusal: { status: 401 } });
   for (const line of ['audit_forward_enabled 1', 'audit_forward_events_total{result="dropped"} 1', 'audit_forward_events_total{result="failed"} 2', 'audit_forward_pending 2', 'audit_forward_refused_status 401']) assert.ok(on.includes(line), line);
-  assert.ok(AuditMetrics.lines({ enabled: true, buffer: [1], backlog: 7 }).includes('audit_forward_pending 7'), 'an outbox backlog wins over the buffer');
+  assert.ok(AuditMetrics.lines({ enabled: true, buffer: [1], pendingCount: () => 7 }).includes('audit_forward_pending 7'), 'an outbox backlog wins over the buffer');
   const off = AuditMetrics.lines(undefined);
   assert.ok(off.includes('audit_forward_enabled 0') && off.includes('audit_forward_events_total{result="recorded"} 0') && off.includes('audit_forward_refused_status 0'));
 });

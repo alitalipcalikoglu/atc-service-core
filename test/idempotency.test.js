@@ -162,3 +162,24 @@ test('Idempotency: identityOf lets a session-based service scope rows to its own
   assert.equal(n, 3);
   await a.close();
 });
+
+test('Idempotency: expired answers are deleted by time, on a quiet service and right after a restart too', async () => {
+  let t = 1_000_000_000;
+  const { a, raw } = await app(() => t);
+  const keys = (/** @type {DatabaseSync} */ db) => db.prepare('SELECT idem_key AS k FROM service_idempotency ORDER BY created_at').all().map((r) => r.k);
+  await post(a, '/things', { x: 1 }, { 'idempotency-key': 'quiet-0001' });
+  t += Idempotency.TTL_MS + 1;
+  await post(a, '/things', { x: 1 }, { 'idempotency-key': 'quiet-0002' });
+  assert.deepEqual(keys(raw), ['quiet-0002'], 'one write a day is enough');
+
+  t += Idempotency.TTL_MS + 1;
+  const b = Fastify();
+  b.decorateRequest('apiKey', null);
+  b.addHook('onRequest', async (r) => { /** @type {any} */ (r).apiKey = { id: 'shop' }; });
+  Idempotency.register(b, { raw, now: () => t });
+  b.post('/things', { config: { idempotent: true } }, async () => ({ ok: true }));
+  await post(b, '/things', {}, { 'idempotency-key': 'quiet-0003' });
+  assert.deepEqual(keys(raw), ['quiet-0003'], 'the first write after a start');
+  await a.close();
+  await b.close();
+});

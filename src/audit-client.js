@@ -1,8 +1,10 @@
 import { isIP } from 'node:net';
 import { createHash } from 'node:crypto';
 import { Ids } from './ids.js';
+import { ResponseBody } from './response-body.js';
 
 export { AuditMetrics } from './audit-metrics.js';
+export { AuditOutbox } from './audit-outbox.js';
 
 /**
  * @typedef {{ warn: (obj: object, msg?: string) => void, error: (obj: object, msg?: string) => void }} AuditLogger
@@ -30,6 +32,7 @@ export { AuditMetrics } from './audit-metrics.js';
  *   ids already marked (a crash-and-retry can call it, or attempt to, more than once).
  * @property {() => void} [purge] Delete old sent rows per whatever retention window the caller
  *   configured; called once per flush tick. Optional — omit to keep every sent row forever.
+ * @property {(e: AuditEvent) => void} [add] Store an event as a row. With it `record()` works in outbox mode too.
  * @property {() => number} [count] Number of not-yet-sent rows, for `pendingCount()`. Optional — without
  *   it `pendingCount()` reports at most one batch's worth (what `pending(batchSize)` returns).
  */
@@ -46,8 +49,8 @@ export { AuditMetrics } from './audit-metrics.js';
  *   acceptable — the caller durably inserts the event into its own DB (in the same transaction as
  *   the business mutation the event is *about*, so the two can never disagree: commit lands both
  *   or neither, rollback leaves neither) and this client's timer drains that table instead of an
- *   in-memory buffer. `record()` is not used in this mode — inserting is the caller's job, exactly
- *   because it needs to happen inside a transaction this client has no part of.
+ *   in-memory buffer. {@link AuditOutbox} is that table's store. `record()` (the route hook uses it)
+ *   then writes a row too, in the caller's transaction when one is open.
  *
  * What happens to a batch the target does not accept, in either mode:
  *
@@ -127,16 +130,21 @@ export class AuditClient {
   }
 
   /**
-   * Queue one event. Returns false when forwarding is disabled. Not for outbox mode — the whole
-   * point of that mode is that the caller inserts the row itself, inside its own transaction; this
-   * throws rather than silently accepting an event that would bypass that guarantee. The event is
+   * Queue one event. Returns false when forwarding is disabled. In outbox mode the event becomes a row
+   * of the outbox; a source without `add` throws, rather than silently accepting an event that would
+   * not be durable. The event is
    * clamped ({@link clamp}) and copied here, so a malformed one never enters the buffer: one that
    * cannot even be read is dropped with an error line, and `false` is returned.
    * @param {AuditEvent} e
    */
   record(e) {
-    if (this.outbox) throw new Error('AuditClient.record() is not used in outbox mode — insert into the outbox table directly, in the same transaction as the business mutation');
+    if (this.outbox && !this.outbox.add) throw new Error('AuditClient.record() is not used in outbox mode — insert into the outbox table directly, in the same transaction as the business mutation');
     if (!this.target) return false;
+    if (this.outbox?.add) {
+      this.outbox.add(e);
+      this.stats.recorded++;
+      return true;
+    }
     /** @type {WireEvent & { id: string, at: string }} */
     let event;
     try {
@@ -436,10 +444,10 @@ export class AuditClient {
           if (this.refusal) this.logger.warn({ status: this.refusal.status, refusedForMs: Date.now() - this.refusal.since }, 'audit target accepts events again');
           this.refusal = null;
           this.overflow = 0;
-          await res.body?.cancel().catch(() => {});
+          await ResponseBody.discard(res);
           return 'sent';
         }
-        const body = await res.text().catch(() => '');
+        const body = await ResponseBody.snippet(res);
         if (status >= 500 || status === 408 || status === 425 || status === 429) {
           failure = `audit service responded ${status}`;
         } else {

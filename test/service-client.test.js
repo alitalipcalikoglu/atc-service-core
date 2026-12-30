@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { NetGuard } from '../src/net-guard.js';
 import { ServiceClient, ServiceClientError } from '../src/service-client.js';
@@ -16,7 +17,7 @@ function fakeFetch(answers) {
     if (a.throws) { const e = new Error(a.throws); e.name = a.throws === 'timeout' ? 'TimeoutError' : 'TypeError'; throw e; }
     const text = a.body === undefined ? '' : typeof a.body === 'string' ? a.body : JSON.stringify(a.body);
     const headers = new Headers({ 'content-type': 'application/json', ...(a.headers ?? {}) });
-    return { ok: (a.status ?? 200) < 300, status: a.status ?? 200, headers, text: async () => text };
+    return new Response(a.status === 204 ? null : text, { status: a.status ?? 200, headers });
   };
   return { fetch: /** @type {typeof fetch} */ (/** @type {unknown} */ (fn)), calls };
 }
@@ -110,6 +111,29 @@ test('ServiceClient: DNS, connect and response share one attempt budget; a hung 
   const seen = fakeFetch([{ status: 200, body: {} }]);
   await client(seen, { guard: slow, timeoutMs: 300, retries: 0 }).get('/x');
   assert.ok(seen.calls[0].init.signal instanceof AbortSignal);
+});
+
+test('ServiceClient: a body that stops arriving is a TIMEOUT like a missing answer, and an endless one ends at the limit', async () => {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('{"a":');
+    if (req.url !== '/endless') return;
+    const chunk = Buffer.alloc(64 * 1024, 0x20);
+    const more = () => { while (!res.destroyed && res.write(chunk)); };
+    res.on('drain', more).on('error', () => {});
+    more();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', () => r(undefined)));
+  const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+  const c = new ServiceClient({ baseUrl: `http://127.0.0.1:${port}`, name: 'atc-media', timeoutMs: 200, retries: 0, maxResponseBytes: 1024 * 1024 });
+  try {
+    await assert.rejects(c.get('/stalled'), (/** @type {any} */ e) => e instanceof ServiceClientError && e.code === 'TIMEOUT' && e.statusCode === 504 && e.message === 'atc-media: no answer within 200 ms');
+    c.timeoutMs = 5_000;
+    await assert.rejects(c.get('/endless'), (/** @type {any} */ e) => e.code === 'RESPONSE_TOO_LARGE' && e.status === 200 && e.retryable === false);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 });
 
 test('ServiceClient.parseRetryAfter: seconds or an HTTP date', () => {

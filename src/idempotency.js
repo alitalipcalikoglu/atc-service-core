@@ -29,6 +29,8 @@ export class Idempotency {
   static TTL_MS = 24 * 3_600_000;
   /** A row still "in progress" after this long belongs to a request that died; it may be taken over. */
   static STALE_MS = 120_000;
+  /** Expired rows are deleted by a write, at most this often; the first write after a start always does it. */
+  static PURGE_EVERY_MS = 600_000;
 
   /**
    * @param {object} o
@@ -45,7 +47,7 @@ export class Idempotency {
     this.identityOf = identityOf;
     this.ttlMs = ttlMs;
     this.now = now;
-    this.inserts = 0;
+    this.purgedAt = -Infinity;
     raw.exec(`CREATE TABLE IF NOT EXISTS service_idempotency (
       key_id TEXT NOT NULL, idem_key TEXT NOT NULL, request_hash TEXT NOT NULL,
       state TEXT NOT NULL, status INTEGER, content_type TEXT, body TEXT, created_at INTEGER NOT NULL,
@@ -143,7 +145,12 @@ export class Idempotency {
     if (!row) {
       if (Number(this.stmt.start.run(keyId, header, hash, now).changes) === 1) {
         /** @type {any} */ (request).idempotency = { keyId, key: header };
-        if (++this.inserts % 100 === 0) this.stmt.purge.run(now - this.ttlMs);
+        // By time, not by a count of writes: a quiet service, or one that restarts often, would never reach
+        // the count and keep stored answers for good.
+        if (now - this.purgedAt >= Idempotency.PURGE_EVERY_MS) {
+          this.purgedAt = now;
+          this.stmt.purge.run(now - this.ttlMs);
+        }
         return false;
       }
       row = /** @type {any} */ (this.stmt.get.get(keyId, header));

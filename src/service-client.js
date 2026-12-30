@@ -1,4 +1,5 @@
 import { NetGuardError } from './net-guard.js';
+import { ResponseBody, ResponseTooLargeError } from './response-body.js';
 
 /**
  * Thrown by {@link ServiceClient}: the target answered outside 2xx, could not be reached inside the
@@ -156,18 +157,18 @@ export class ServiceClient {
    * @returns {Promise<any>}
    */
   async #attempt(method, url, headers, body, timeoutMs, signal) {
-    /** @type {Response} */
+    /** @type {Response|undefined} */
     let res;
+    let text = '';
     try {
       res = await this.fetch(url, { method, headers, body, signal, redirect: 'error' });
+      // The signal ends a body that stops arriving as well, so this is inside the same try.
+      text = await ResponseBody.text(res, this.maxResponseBytes);
     } catch (err) {
+      if (err instanceof ResponseTooLargeError) throw new ServiceClientError(`${this.name}: ${err.message}`, { code: 'RESPONSE_TOO_LARGE', status: res?.status, retryable: false });
       const timeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
       throw new ServiceClientError(`${this.name}: ${timeout ? `no answer within ${timeoutMs} ms` : `unreachable (${err instanceof Error ? err.message : String(err)})`}`, { code: timeout ? 'TIMEOUT' : 'NETWORK', retryable: true, cause: err });
     }
-    const declared = Number(res.headers.get('content-length') ?? 0);
-    if (declared > this.maxResponseBytes) throw new ServiceClientError(`${this.name}: response of ${declared} bytes exceeds ${this.maxResponseBytes}`, { code: 'RESPONSE_TOO_LARGE', status: res.status, retryable: false });
-    const text = await res.text();
-    if (text.length > this.maxResponseBytes) throw new ServiceClientError(`${this.name}: response exceeds ${this.maxResponseBytes} bytes`, { code: 'RESPONSE_TOO_LARGE', status: res.status, retryable: false });
     /** @type {unknown} */
     let parsed = null;
     if (text !== '') {
