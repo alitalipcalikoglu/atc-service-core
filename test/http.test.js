@@ -143,3 +143,19 @@ test('send: never connects to a link-local or metadata address, whoever vetted t
   await assert.rejects(HttpCaller.send({ url, address: '::ffff:169.254.169.254', family: 6 }, 'GET', {}, '', 300), refused);
   await assert.rejects(HttpCaller.send({ url: new URL('http://[fd00:ec2::254]/'), address: '127.0.0.1', family: 4 }, 'GET', {}, '', 300), refused, 'a literal host is dialled without the pinned lookup');
 });
+
+test('send: Retry-After reaches the caller as milliseconds, from seconds or a date; an unreadable one is absent', async (t) => {
+  /** @type {string|undefined} */ let header;
+  const { port, close } = await withServer((req, res) => { res.writeHead(429, header === undefined ? {} : { 'retry-after': header }); res.end(); });
+  t.after(close);
+  const refused = async (/** @type {string|undefined} */ value) => {
+    header = value;
+    return HttpCaller.send(target(port), 'GET', {}, '', 2_000).then(() => assert.fail('resolved'), (/** @type {CallError} */ err) => err.retryAfterMs);
+  };
+  assert.equal(await refused('120'), 120_000);
+  assert.equal(await refused('soon'), undefined);
+  assert.equal(await refused(undefined), undefined);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-01-01T00:00:00Z') });
+  assert.equal(await refused('Tue, 01 Jan 2030 00:05:00 GMT'), 300_000);
+  assert.equal(await refused('Mon, 31 Dec 2029 00:00:00 GMT'), 0, 'a date that has passed asks for no delay');
+});

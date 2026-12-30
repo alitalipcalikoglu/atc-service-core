@@ -1,6 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { NetGuard } from './net-guard.js';
+import { ServiceClient } from './service-client.js';
 
 /** @typedef {import('./net-guard.js').VettedTarget} VettedTarget */
 
@@ -12,7 +13,7 @@ import { NetGuard } from './net-guard.js';
 export class CallError extends Error {
   /**
    * @param {string} message
-   * @param {{ httpStatus?: number|null, response?: string, retryable: boolean, code?: string }} info
+   * @param {{ httpStatus?: number|null, response?: string, retryable: boolean, code?: string, retryAfterMs?: number }} info
    */
   constructor(message, info) {
     super(message);
@@ -22,6 +23,8 @@ export class CallError extends Error {
     this.response = info.response ?? '';
     this.retryable = info.retryable;
     this.code = info.code;
+    /** Delay the target asked for (`Retry-After`, seconds or a date), milliseconds, unbounded; `undefined` when it sent none. */
+    this.retryAfterMs = info.retryAfterMs;
     /** HTTP status when the error reaches a reply: `504` for a timeout, `502` for any other upstream failure. */
     this.statusCode = info.code === 'TIMEOUT' ? 504 : 502;
   }
@@ -97,7 +100,9 @@ export class HttpCaller {
         const finish = () => {
           const snippet = Buffer.concat(chunks).toString('utf8', 0, maxResponse).replace(/\s+/g, ' ').trim();
           if (status >= 200 && status < 300) return settle(resolve, { httpStatus: status, response: snippet });
-          settle(reject, new CallError(`${label} responded ${status}${snippet ? `: ${snippet.slice(0, 200)}` : ''}`, { httpStatus: status, response: snippet, retryable: HttpCaller.isRetryableStatus(status) }));
+          const retryAfter = res.headers['retry-after'];
+          const retryAfterMs = retryAfter === undefined ? undefined : ServiceClient.parseRetryAfter(retryAfter, Date.now()) ?? undefined;
+          settle(reject, new CallError(`${label} responded ${status}${snippet ? `: ${snippet.slice(0, 200)}` : ''}`, { httpStatus: status, response: snippet, retryable: HttpCaller.isRetryableStatus(status), retryAfterMs }));
         };
         res.on('data', (c) => {
           if (settled) return;
