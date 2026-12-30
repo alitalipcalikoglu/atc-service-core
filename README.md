@@ -59,8 +59,8 @@ Every module's own JSDoc explains the exact contract and which per-service behav
 `LogFields` (`./log-fields`, applied by `requestOptions` and `ConsoleLogger`) keeps other people's data and credentials out of the logs. A line is built from what is known to be harmless, so a new route or error type declares nothing:
 
 - `req.url` is the pattern of the matched route (`/v1/suppressions/:email`), never the URL. A parameter is filled in only when it is a generated id (`Ids`): `/v1/files/fil_…/download`. The query string is left out; a request no route matched says `(no route)`.
-- `err` and `error` keep type, message, stack, cause and technical properties (`code`, `status`, `statusCode`, `syscall`, …). Other properties, such as a response body, are left out.
-- The message and every text of an error lose the path and query of URLs (`https://host/…` stays), e-mail addresses, bearer tokens and the input a JSON parser quotes.
+- An error, under any key, bound to a child logger or logged on its own, keeps type, message, stack, cause, aggregated errors and technical properties (`code`, `status`, `statusCode`, `syscall`, …). Other properties, such as a response body, are left out.
+- The message and every text of an error lose credentials, path and query of URLs and connection strings (`https://host/…` stays, or `https://…` when the host is not certain), e-mail addresses, bearer tokens and the input a JSON parser quotes.
 
 A service passes no `serializers` of its own. What it logs under any other key it answers for itself: ids, counts, names of its own configuration, never a caller's value.
 

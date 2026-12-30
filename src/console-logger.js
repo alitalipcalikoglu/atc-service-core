@@ -13,17 +13,14 @@ export class ConsoleLogger {
   /** @param {{ level?: keyof typeof LEVELS, bindings?: object }} [opts] */
   constructor({ level = 'info', bindings = {} } = {}) {
     this.level = level;
-    this.bindings = bindings;
+    this.bindings = LogFields.fields(bindings);
   }
 
   /** @param {keyof typeof LEVELS} level @param {[obj: object|string, msg?: string]} args */
   #log(level, args) {
     if (LEVELS[level] < LEVELS[this.level]) return;
-    const [a, b] = args;
-    const extra = typeof a === 'string' ? {} : a;
-    const text = typeof a === 'string' ? a : b;
-    const msg = text === undefined ? undefined : LogFields.text(text);
-    const line = { level, time: Date.now(), ...this.bindings, ...LogFields.apply(extra), msg };
+    const { fields, msg } = LogFields.call(...args);
+    const line = { level, time: Date.now(), ...this.bindings, ...fields, msg };
     (level === 'error' || level === 'fatal' ? console.error : console.log)(JSON.stringify(line));
   }
 

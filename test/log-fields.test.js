@@ -62,7 +62,7 @@ test('LogFields.text cuts what carries data and keeps the rest', () => {
 });
 
 test('LogFields.text stays fast on hostile input', () => {
-  for (const unit of ['a', '"', '?a', '@', 'a@', 'http://', '%40', '"/', 'GET:/', 'bearer ', '" is not valid JSON']) {
+  for (const unit of ['a', '"', '?a', '@', 'a@', 'http://', '%40', '"/', 'GET:/', 'bearer ', '" is not valid JSON', '://', 'a://', 'a@b://', 'Unexpected token ', '?=']) {
     const started = performance.now();
     LogFields.text(unit.repeat(200_000));
     assert.ok(performance.now() - started < 500, JSON.stringify(unit));
@@ -87,4 +87,85 @@ test('ConsoleLogger writes errors as LogFields allows, message and stack include
   const line = String(out.mock.calls[0].arguments[0]);
   assert.doesNotMatch(line, /SECRET/);
   assert.deepEqual([JSON.parse(line).err.message, JSON.parse(line).error, JSON.parse(line).job], ['refused …', 'https://h.example/…', 'j1']);
+});
+
+test('LogFields.text: every form in which V8 quotes the input of a failed JSON.parse', () => {
+  const secret = 'hunter2';
+  for (const input of [secret, `{"password": ${secret}}`, `${secret}${' "x"'.repeat(40)}`, `{"a": ${'1'.repeat(80)}, "password": ${secret}, "b": "${'y'.repeat(80)}"}`, `{"a": "${'y'.repeat(80)}", "password": ${secret}`, `{"p": ${secret} is not valid JSON ${secret}}`, `{\n"p": ${secret}\n}`]) {
+    /** @type {any} */ let parse;
+    try { JSON.parse(input); } catch (err) { parse = err; }
+    assert.match(parse.message, /is not valid JSON$/, input);
+    for (const text of [parse.message, parse.stack, `body of 5 bytes: ${parse.message}`]) {
+      assert.doesNotMatch(LogFields.text(text), /hun|unt|ter2|'h'/, text);
+      assert.match(LogFields.text(text), /is not valid JSON/);
+    }
+  }
+});
+
+test('LogFields.text: a URL keeps its host only when nothing in it can be mistaken for one', () => {
+  for (const [text, want] of [
+    ['https://user:SECRET@h.example:8443/x', 'https://h.example:8443/…'],
+    [`https://user:${'SECRET'.repeat(60)}@h.example/x`, 'https://h.example/…'],
+    ['redis://:SECRET@10.0.0.5:6379/0', 'redis://10.0.0.5:6379/…'],
+    ['postgres://app:SEC@RET@db.internal:5432/app', 'postgres://db.internal:5432/…'],
+    ['postgres://app:SEC/RET@db.internal/app', 'postgres://…'],
+    ['smtp://SEC#RET:x@mail.example', 'smtp://…'],
+    ['amqp://u:"SECRET\'<@mq.example', 'amqp://mq.example/…'],
+    ['amqps://u:SECRET@[fd00::5]:5671/v', 'amqps://[fd00::5]:5671/…'],
+    ['https://u:SECRET@h.example:SECRET/x', 'https://…'],
+    ['https://SECRET:x', 'https://…'],
+    ['averyveryverylongscheme://u:SECRET@h.example/x', 'averyveryverylongscheme://h.example/…'],
+    ['https://h.example/u/SECRET@SECRET.example', 'https://…'],
+    ['at file:///srv/a.js?u=https://u:SECRET@h.example/x', 'at file:///srv/a.js?u=https://h.example/…'],
+    ['see (https://h.example), then', 'see (https://h.example/… then'],
+    [`${'x '.repeat(4_090)}https://user:SECRET@h.example/x`, undefined],
+    [`${'x '.repeat(40_000)}https://user:SECRET@h.example/x`, undefined],
+    [`${'S'.repeat(100)}ECRET@mail.example`, '…'],
+    [`/p?${'k'.repeat(300)}=SECRET`, '/p?…'],
+  ]) {
+    const got = LogFields.text(/** @type {string} */ (text));
+    assert.doesNotMatch(got, /SEC|RET\b/, text);
+    if (want !== undefined) assert.equal(got, want);
+    assert.ok(got.length <= LogFields.MAX_TEXT);
+  }
+});
+
+test('every way an error or a request reaches a logger is cleaned: bare, bound, nested, aggregated', (t) => {
+  const bad = () => Object.assign(new Error('refused a@SECRET.example', { cause: Object.assign(new Error('https://u:SECRET@h.example'), { body: 'SECRET' }) }), { body: 'SECRET' });
+  const request = { method: 'GET', url: '/x?SECRET', headers: { authorization: 'SECRET' }, routeOptions: { url: '/x' } };
+  /** @type {[string, (log: any) => void][]} */
+  const calls = [
+    ['bare', (log) => log.error(bad())],
+    ['bare with a message', (log) => log.error(bad(), 'failed for a@SECRET.example')],
+    ['err without a message', (log) => log.error({ err: bad() })],
+    ['aggregate', (log) => log.error({ err: new AggregateError([bad(), bad()], 'all a@SECRET.example') }, 'x')],
+    ['another key', (log) => log.error({ reason: bad(), list: [bad()], result: { inner: bad() }, target: new URL('https://u:SECRET@h.example/SECRET') }, 'x')],
+    ['bound err', (log) => log.child({ err: bad() }).error('x')],
+    ['bound req', (log) => log.child({ req: request }).error('x')],
+  ];
+  const print = t.mock.method(console, 'error', () => {});
+  const { stream, ...options } = /** @type {any} */ (requestOptions({ trustedProxies: [] }).logger);
+  const write = t.mock.method(stream, 'write', () => true);
+  const app = Fastify({ logger: { ...options, stream } });
+  for (const [name, call] of calls) {
+    for (const [kind, log, out] of [['console', new ConsoleLogger(), print], ['pino', app.log, write]]) {
+      const before = /** @type {any} */ (out).mock.calls.length;
+      call(log);
+      const lines = /** @type {any} */ (out).mock.calls.slice(before).map((/** @type {any} */ c) => String(c.arguments[0]));
+      assert.equal(lines.length, 1, `${kind} ${name}`);
+      assert.doesNotMatch(lines[0], /SECRET/, `${kind} ${name}`);
+      const line = JSON.parse(lines[0]);
+      if (name === 'bare') assert.deepEqual([line.msg, line.err.type, line.err.cause.message], ['refused …', 'Error', 'https://h.example/…'], kind);
+      if (name === 'aggregate') assert.equal(line.err.errors.length, 2, kind);
+      if (name === 'another key') assert.equal(line.result.inner.message, 'refused …', kind);
+    }
+  }
+});
+
+test('ConsoleLogger: a circular or very deep field costs that field, not the line', (t) => {
+  const out = t.mock.method(console, 'log', () => {});
+  /** @type {any} */ const loop = { n: 1 };
+  loop.self = loop;
+  new ConsoleLogger().info({ loop }, 'kept');
+  assert.equal(JSON.parse(String(out.mock.calls[0].arguments[0])).msg, 'kept');
 });
