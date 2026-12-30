@@ -10,6 +10,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { LogFields } from './log-fields.js';
 import { LogStream } from './log-stream.js';
 import { ProxyChain } from './proxy-chain.js';
 import { RequestContext } from './request-context.js';
@@ -51,6 +52,9 @@ export function readServiceVersion(importMetaUrl) {
  * `trustedProxies` decides `request.ip`, `ips`, `host` and `protocol` by the rules of
  * {@link ProxyChain}. The request id is generated before anything else looks at a request, so that is
  * where its forwarding headers are cut down to the trusted part.
+ *
+ * The logger writes what {@link LogFields} lets through: the route's pattern instead of the URL, and
+ * errors without the data in them. A service declares nothing for a new route.
  * @param {object} o
  * @param {readonly string[]} o.trustedProxies `config.trustedProxies` (`parseTrustedProxies`), `[]` = no proxy.
  * @param {import('fastify').FastifyBaseLogger|null} [o.logger] `this.logger`, when the caller
@@ -66,7 +70,7 @@ export function requestOptions({ trustedProxies, logger = null, logLevel = 'info
     trustProxy: proxies.trustProxy(),
     loggerInstance: logger ?? undefined,
     // Bounded standard output: a log reader that falls behind costs dropped lines, never unbounded memory (see LogStream).
-    logger: logger ? undefined : { level: logLevel, redact: ['req.headers.authorization', ...extraRedact], stream: LogStream.stdout() },
+    logger: logger ? undefined : { level: logLevel, redact: ['req.headers.authorization', ...extraRedact], serializers: LogFields.serializers, hooks: { logMethod: LogFields.logMethod }, stream: LogStream.stdout() },
     // Read here rather than through Fastify's own `requestIdHeader`, which takes the header as it comes.
     requestIdHeader: false,
     genReqId: (req) => {

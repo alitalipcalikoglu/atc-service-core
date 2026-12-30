@@ -21,6 +21,7 @@
     "./http": "./src/http.js",
     "./lifecycle": "./src/lifecycle.js",
     "./log": "./src/console-logger.js",
+    "./log-fields": "./src/log-fields.js",
     "./fastify": "./src/fastify-helpers.js",
     "./secrets": "./src/secret-box.js",
     "./trace": "./src/trace-context.js",

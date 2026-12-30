@@ -1,3 +1,5 @@
+import { LogFields } from './log-fields.js';
+
 const LEVELS = /** @type {const} */ ({ trace: 10, debug: 20, info: 30, warn: 40, error: 50, fatal: 60 });
 
 /**
@@ -5,7 +7,7 @@ const LEVELS = /** @type {const} */ ({ trace: 10, debug: 20, info: 30, warn: 40,
  * (`log.info(msg)` or `log.info(obj, msg)`, plus `child(bindings)`). For a process that builds no
  * Fastify instance and so has no pino logger to reuse — e.g. a worker-only entry point that never
  * opens an HTTP listener — but still needs something to pass to `Lifecycle.install`'s `log` and to
- * its own background loop. Stage 6, first adopted by notify/scheduler/webhook-out's `*-worker.js`.
+ * its own background loop. Requests and errors are written as {@link LogFields} allows. Stage 6, first adopted by notify/scheduler/webhook-out's `*-worker.js`.
  */
 export class ConsoleLogger {
   /** @param {{ level?: keyof typeof LEVELS, bindings?: object }} [opts] */
@@ -19,8 +21,9 @@ export class ConsoleLogger {
     if (LEVELS[level] < LEVELS[this.level]) return;
     const [a, b] = args;
     const extra = typeof a === 'string' ? {} : a;
-    const msg = typeof a === 'string' ? a : b;
-    const line = { level, time: Date.now(), ...this.bindings, ...extra, msg };
+    const text = typeof a === 'string' ? a : b;
+    const msg = text === undefined ? undefined : LogFields.text(text);
+    const line = { level, time: Date.now(), ...this.bindings, ...LogFields.apply(extra), msg };
     (level === 'error' || level === 'fatal' ? console.error : console.log)(JSON.stringify(line));
   }
 
