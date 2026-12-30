@@ -38,7 +38,7 @@ test('request log: a double reply and an unhandled error name the route only', a
   app.get('/twice/:token', async (_request, reply) => { reply.raw.end('x'); reply.hijack(); });
   app.get('/late/:token', (_request, reply) => { reply.raw.writeHead(200); reply.raw.end(); reply.send('again'); });
   app.get('/boom/:token', async (request) => { throw Object.assign(new Error(`no answer from https://user:SECRET@host.example:8443/hook/SECRET?sig=SECRET for SECRET@mail.example`), { config: { key: 'SECRET' }, params: request.params }); });
-  for (const url of ['/twice/SECRET', '/late/SECRET', '/boom/SECRET']) await app.inject({ url });
+  for (const url of ['/twice/SECRET', '/late/SECRET', '/late/SECRET?q=SECRET', '/boom/SECRET']) await app.inject({ url });
   assert.doesNotMatch(text(), /SECRET/);
   assert.match(text(), /https:\/\/host\.example:8443\/…/, 'the host that failed stays readable');
   assert.match(text(), /did you forget to \\"return reply\\" in \\"\/…\\" \(GET\)/);
@@ -50,6 +50,7 @@ test('LogFields.text cuts what carries data and keeps the rest', () => {
     ['at f (file:///srv/node_modules/@atc-web/atc-service-core/src/http.js:10:5)', 'at f (file:///srv/node_modules/@atc-web/atc-service-core/src/http.js:10:5)'],
     ['Failed to parse URL from https://hooks.example/T0/B0/tok', 'Failed to parse URL from https://hooks.example/…'],
     ['Route GET:/v1/unsubscribe/tok not found', 'Route GET:/… not found'],
+    ['"return reply" in "/v1/unsubscribe/tok?a=b" (GET)?', '"return reply" in "/…" (GET)?'],
     ["ENOENT: no such file or directory, open '/srv/data/a.db'", "ENOENT: no such file or directory, open '/srv/data/a.db'"],
     ['GET /v1/files?token=abc&x=1 failed', 'GET /v1/files?… failed'],
     ['550 <ali.veli+x@mail.example> unknown', '550 <…> unknown'],

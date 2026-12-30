@@ -109,8 +109,8 @@ export class LogFields {
     let s = LogFields.#withoutJsonInput(text);
     if (s.length > LogFields.MAX_INPUT) s = LogFields.#cut(s, LogFields.MAX_INPUT);
     return s
+      .replace(/"\/[^\s"]*"/g, '"/…"') // first, while a query string in the path still has its closing mark
       .replace(/\S+/g, (token) => LogFields.#token(token))
-      .replace(/"\/[^\s"]*"/g, '"/…"')
       .replace(/\b([A-Z]{3,7}):\/[^\s"]*/g, '$1:/…')
       .replace(/\bbearer\s+[^\s"',]+/gi, 'Bearer …')
       .replace(/[^\s"'<>,;:()/]+/g, (part) => (part.lastIndexOf('@') > 0 || /.%40/i.test(part) ? '…' : part))
