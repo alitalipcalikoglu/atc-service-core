@@ -30,13 +30,15 @@ Each is a separate `exports` subpath so a service only pulls in what it uses. "A
 
 | Import | Contents | Adopters |
 |---|---|---|
-| `@atc-web/atc-service-core/config` | `EnvReader` (`optional`/`required`/`integer`/`boolean`/`list`, `port` — 1..65535, `0` only with `ALLOW_EPHEMERAL_PORT=true` for tests — `url` — `https:` only, `http:` with `ALLOW_INSECURE_URLS=true` for a local install — `enum` (one of a fixed set of words) and `duration` (milliseconds, or `30s`/`5m`/`12h`/`7d`)), `ConfigError`, `parseApiKeys`, `parseAudit`, `parseTarget` | every service |
+| `@atc-web/atc-service-core/config` | `EnvReader` (`optional`/`required`/`integer`/`boolean`/`list`, `port` — 1..65535, `0` only with `ALLOW_EPHEMERAL_PORT=true` for tests — `url` — `https:` only, `http:` with `ALLOW_INSECURE_URLS=true` for a local install — `enum` (one of a fixed set of words) and `duration` (milliseconds, or `30s`/`5m`/`12h`/`7d`)), `ConfigError`, `parseApiKeys`, `parseAudit`, `parseTarget`, `parseTrustProxyHops` (`TRUST_PROXY_HOPS`, see "Client address behind proxies"), `parseActors` (`ACTOR_KEYS` + `ACTOR_SIGNING_KEY`, see "Acting for a person") | every service |
 | `@atc-web/atc-service-core/db` | `Database` (subclass with your own `static MIGRATIONS`; ordered, transactional, tracked in `schema_migrations`, pre-migration snapshot with retention (`keepBackups`, default 3; `Database.listBackups(path)`), forward-version guard, `inTransaction`, idempotent `close()` — see below) | every service |
 | `@atc-web/atc-service-core/audit` | `AuditClient` — buffered/batched mode (fail-safe forwarding to the audit service) for most services, or outbox mode (`{ outbox }`) for a service with a durability requirement on the event itself; shutdown is `drain({ timeoutMs })` (bounded retries) then `close()` (one request per pending batch, no backoff), `pendingCount()` says what is left — see "Shutdown order" below. What happens to events the target does not accept: "AuditClient: refused events". `AuditMetrics.lines(audit)` gives the `audit_forward_*` Prometheus lines every service's `/metrics` carries | every backend service (not audit itself) |
 | `@atc-web/atc-service-core/auth` | `ApiKeyAuth` (bearer key auth; decoration shape is an option; the role scheme is `ROLES` = `read\|write\|readwrite\|admin` with the `GRANTS` lattice as the default of `require()`, registered as `preValidation`; optional key expiry `…@YYYY-MM-DD`, last-use tracking, `describe()` and `metricLines()` without secrets) | every backend service (not console — session+TOTP admin auth, no API keys) |
+| `@atc-web/atc-service-core/actor` | `Actor` (who a request is attributed to; refuses a key that acts for people without a proven person), `ActorToken` (signs and verifies `X-Actor-Signature`), `ActorError` — see "Acting for a person" | content, export, flags, render (verify), console (sign) |
+| `@atc-web/atc-service-core/proxy-chain` | `ProxyChain` — the client address behind a known number of proxies; applied by `requestOptions`, used directly by a caller without Fastify — see "Client address behind proxies" | every service through `./fastify`, console directly |
 | `@atc-web/atc-service-core/lifecycle` | `Lifecycle.install(...)` — signal handling, ordered shutdown steps, force-exit; SIGTERM/SIGINT exit 0 after the steps, an unhandled rejection runs the same steps and exits 1 (see "Shutdown order") | every service |
-| `@atc-web/atc-service-core/fastify` | `jsonParser`, `createErrorHandler`, `registerProbes`, `metricsText`, `registerInfo`/`readServiceVersion`/`SERVICE_CORE_VERSION` (Stage 7: `/v1/info`); `requestOptions`/`registerRequestContext` (Phase 5: the shared request-id/logger block — an inbound `x-request-id` of 1 to 128 characters is taken over, a longer one is replaced by a fresh UUID — and the per-request `RequestContext` + trace-aware log binding; the logger writes to standard output through `LogStream`, a buffer bounded at 4 MiB — see "Log output") | every service (including console, via `registerInfo` directly — see below) |
-| `@atc-web/atc-service-core/http` | `HttpCaller`, `CallError`, `NetGuard`, `NetGuardError`, `Signer` (`t=<unix>,v2=<hex>` over `METHOD\npath\nbody`; the request scope is required and `v2` is the only tag produced or accepted, so a captured signature cannot be replayed against another route). `CallError` carries `statusCode` (`504` timeout, `502` otherwise) and keeps the upstream's status as `httpStatus`; `NetGuardError` carries `statusCode` `422` (target refused), `502` (transient DNS failure), `504` (`TIMEOUT`: the lookup outlived the caller's deadline) or `499` (`ABORTED`: the caller gave up). `NetGuard.resolve(url, { signal })` races the DNS lookup against the signal, so a resolver that never answers cannot outlast the caller's budget | 2 services (scheduler, webhook-out — the only two services that make caller-supplied outbound HTTP calls) |
+| `@atc-web/atc-service-core/fastify` | `jsonParser`, `createErrorHandler`, `registerProbes`, `metricsText`, `registerInfo`/`readServiceVersion`/`SERVICE_CORE_VERSION` (Stage 7: `/v1/info`); `requestOptions`/`registerRequestContext` (both need `trustProxyHops`; Phase 5: the shared request-id/logger/`trustProxy` block — an inbound `x-request-id` of 1 to 128 characters is taken over, a longer one is replaced by a fresh UUID — and the per-request `RequestContext` + trace-aware log binding; the logger writes to standard output through `LogStream`, a buffer bounded at 4 MiB — see "Log output") | every service (including console, via `registerInfo` directly — see below) |
+| `@atc-web/atc-service-core/http` | `HttpCaller`, `CallError`, `NetGuard`, `NetGuardError`, `Signer` (`t=<unix>,v2=<hex>` over `METHOD\npath\nbody`; the request scope is required and `v2` is the only tag produced or accepted, so a captured signature cannot be replayed against another route). `CallError` carries `statusCode` (`504` timeout, `502` otherwise) and keeps the upstream's status as `httpStatus`; `NetGuardError` carries `statusCode` `422` (target refused), `502` (transient DNS failure), `504` (`TIMEOUT`: the lookup outlived the caller's deadline) or `499` (`ABORTED`: the caller gave up). `NetGuard.resolve(url, { signal })` races the DNS lookup against the signal, so a resolver that never answers cannot outlast the caller's budget. Link-local and cloud metadata addresses (`NetGuard.isMetadataAddress`) are refused with `PRIVATE_ADDRESS` even with `allowPrivate`: in `check()`, for every address a name resolves to, and by `HttpCaller.send` on every connection | 2 services (scheduler, webhook-out — the only two services that make caller-supplied outbound HTTP calls) |
 | `@atc-web/atc-service-core/secrets` | `SecretBox` — AES-256-GCM sealing of a small secret at rest, versioned format (`v1.` single-key; `v2.` embeds a `keyId` for a caller managing more than one key — e.g. rotation), key supplied by the caller (never stored in the database); `open()` throws on anything that is not a sealed value, plaintext included | 2 services (webhook-out on `v1.`, console on `v2.` — its own `TotpKeyring` builds the current/previous rotation logic on top; this stays a single-key primitive) |
 | `@atc-web/atc-service-core/trace` | `TraceContext` — W3C `traceparent` subset parse/generate, mirroring `atc-gateway/src/trace-context.js`'s convention exactly (source of truth; gateway itself has no dependency on this package) | every backend service (every backend consumer; not console, which imports it indirectly via `./request-context`) |
 | `@atc-web/atc-service-core/request-context` | `RequestContext` — `AsyncLocalStorage`-based per-request correlation state (`requestId` + `TraceContext`), explicit opt-in `propagationHeaders()` for a trusted-internal outbound call | every service |
@@ -50,6 +52,51 @@ Every module's own JSDoc explains the exact contract and which per-service behav
 ## Log output
 
 `requestOptions` points every service's Fastify (pino) logger at `LogStream.stdout()` (`src/log-stream.js`): standard output with a 4 MiB buffer. When the process that reads the logs (PM2's daemon, a container runtime) falls behind, lines past that buffer are dropped and counted, and once the buffer drains one `warn` line says how many (`"msg":"log lines dropped: the log reader fell behind","dropped":N`). On exit the rest is written synchronously for at most 2 s. pino's own default destination buffers without a limit: under a sustained few thousand requests a second the unread lines stayed in the heap until PM2's `max_memory_restart` restarted the service, and the exit-time flush of that backlog then held the process past its force-exit timer until PM2 killed it. A service that wants every line under such load should log less per request (`LOG_LEVEL=warn`), not buffer more.
+
+## Client address behind proxies
+
+`TRUST_PROXY_HOPS` is the number of reverse proxies in front of a service: `0` (default) none, `1` one load balancer or the gateway, `2` a CDN in front of that. Every proxy appends the address it accepted the connection from to `X-Forwarded-For`, so only the last `TRUST_PROXY_HOPS` entries are evidence and the client is the one the outermost trusted proxy appended:
+
+```
+TRUST_PROXY_HOPS=2
+X-Forwarded-For: 6.6.6.6, 203.0.113.9, 198.51.100.2      (client wrote 6.6.6.6, CDN appended 203.0.113.9, load balancer 198.51.100.2)
+request.ip       203.0.113.9
+```
+
+A header with fewer entries than hops, or with something other than an address among the trusted ones, did not come through that chain: the socket address is the client, and `X-Forwarded-Host`/`-Proto` of that request are ignored too. A count cannot prove that a request passed the proxies, so the port must be reachable through them only. Setting it too high lets clients choose their address; too low makes them share the proxy's.
+
+```js
+trustProxyHops: parseTrustProxyHops(r),                                  // config; a leftover TRUST_PROXY is a ConfigError
+Fastify({ ...requestOptions({ trustProxyHops, logger, logLevel }), … }); // sets trustProxy; do not set it again
+registerRequestContext(app, { trustProxyHops });
+ProxyChain.clientAddress(headers.get('x-forwarded-for'), socketAddress, trustProxyHops); // without Fastify
+```
+
+Unlike numbers in other software, Fastify's own numeric `trustProxy` trusts nobody (it cannot see how long the header is); `requestOptions` passes a function and cuts the forwarding headers down to the trusted part before anything reads them.
+
+## Acting for a person
+
+An API key listed in `ACTOR_KEYS` (the admin console) acts for people. Every write it sends must name the person in `X-Actor` and prove the name in `X-Actor-Signature: t=<ms>[,r=<role>],v1=<hex>`, where `v1` is HMAC-SHA256 under the shared `ACTOR_SIGNING_KEY` over the lines `atc-actor`, service id, person, API key id, `t`, role (empty when none). It is good for five minutes either way.
+
+| Request of a key in `ACTOR_KEYS` | Answer |
+|---|---|
+| `X-Actor` or its signature missing or malformed | `400 ACTOR_REQUIRED` |
+| signature for another person, key or service, under another secret, or too old | `403 ACTOR_SIGNATURE_INVALID` |
+| proven person | attributed to the person; audit events carry `actor: { type: 'admin', id: <person> }` and `meta.via: <key id>` |
+
+Keys not listed have both headers ignored. The service id in the signature keeps a token at the service it was made for even when several share a signing key; two instances of one service need different signing keys. Within its window a token is not bound to one request: it protects against a leaked API key, not against someone who can read the traffic.
+
+```js
+// verifying service
+const actor = new Actor({ service: 'atc-content', actors: parseActors(r, apiKeys) });
+app.addHook('onSend', actor.auditHook(audit));    // instead of AuditClient.hook(audit)
+api.addHook('onRequest', auth.hook);
+api.addHook('onRequest', actor.hook);             // refuses unproven writes, before validation and idempotent replays
+actor.of(request);                                // name for records; actor.identify(request) → { keyId, person, role }
+
+// signing caller
+Object.assign(headers, ActorToken.headers(signingKey, { actor: 'ada', keyId: 'atc-console', audience: 'atc-content', role: 'admin' }));
+```
 
 ## Migration standard
 

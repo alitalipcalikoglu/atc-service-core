@@ -17,7 +17,7 @@ test('package.json declares the exact subpaths this package actually has real ad
   // needing it, so it shipped speculative and was cut. This time it has concrete adopters (all 11
   // backend Fastify consumers plus console), driven by a real audit finding with tested trust
   // semantics, not speculative infrastructure.
-  assert.deepEqual(Object.keys(pkg.exports).sort(), ['./audit', './auth', './config', './db', './fastify', './http', './lifecycle', './log', './secrets', './trace', './request-context', './idempotency', './ids', './pagination', './service-client'].sort());
+  assert.deepEqual(Object.keys(pkg.exports).sort(), ['./actor', './audit', './auth', './config', './db', './fastify', './http', './lifecycle', './log', './secrets', './trace', './request-context', './idempotency', './ids', './pagination', './service-client', './proxy-chain'].sort());
 });
 
 test('every subpath resolves and exports its documented members', async () => {
@@ -26,6 +26,8 @@ test('every subpath resolves and exports its documented members', async () => {
   assert.equal(typeof config.parseApiKeys, 'function');
   assert.equal(typeof config.parseAudit, 'function');
   assert.equal(typeof config.parseTarget, 'function');
+  assert.equal(typeof config.parseTrustProxyHops, 'function');
+  assert.equal(typeof config.parseActors, 'function');
 
   const db = await import('../src/db.js');
   assert.ok(db.Database);
@@ -69,6 +71,12 @@ test('every subpath resolves and exports its documented members', async () => {
 
   const serviceClient = await import('../src/service-client.js');
   assert.ok(serviceClient.ServiceClient && serviceClient.ServiceClientError);
+
+  const actor = await import('../src/actor.js');
+  assert.ok(actor.Actor && actor.ActorError && actor.ActorToken);
+
+  const proxyChain = await import('../src/proxy-chain.js');
+  assert.ok(proxyChain.ProxyChain);
 
   assert.equal(typeof fastifyHelpers.requestOptions, 'function');
   assert.equal(typeof fastifyHelpers.registerRequestContext, 'function');

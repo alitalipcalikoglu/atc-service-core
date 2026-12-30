@@ -34,12 +34,17 @@ export class NetGuardError extends Error {
  * Outbound request guard against SSRF: only absolute http(s) URLs whose host resolves
  * exclusively to public unicast addresses may be contacted. The vetted address is pinned
  * for the actual connection so DNS rebinding between check and connect is not possible.
+ *
+ * `allowPrivate` opens private ranges, never link-local or cloud metadata addresses
+ * ({@link isMetadataAddress}): those hand out the host's credentials and are nobody's service. That rule
+ * holds for a URL naming the address, for every address a name resolves to, and again in
+ * `HttpCaller.send` for the address each connection is opened to.
  */
 export class NetGuard {
   /**
    * @param {object} [opts]
    * @param {boolean} [opts.allowHttp]        Permit plain http:// targets. Default false.
-   * @param {boolean} [opts.allowPrivate]     Permit hosts on private/loopback ranges (internal services). Default false.
+   * @param {boolean} [opts.allowPrivate]     Permit hosts on private/loopback ranges (internal services), link-local and metadata addresses excepted. Default false.
    * @param {string[]} [opts.allowedHosts]    Lower-case host allowlist (exact or parent domain). Empty = any.
    * @param {typeof dnsLookup} [opts.lookup]  Injectable resolver for tests.
    * @param {(ip: string) => boolean} [opts.isPublic]  Injectable address predicate for tests.
@@ -53,7 +58,8 @@ export class NetGuard {
   }
 
   /**
-   * Static checks that need no network: scheme, credentials, host allowlist. Used when a job is
+   * Static checks that need no network: scheme, credentials, host allowlist, a link-local or metadata
+   * address as the host. Used when a job is
    * saved so mistakes surface immediately.
    * @param {string} rawUrl
    * @returns {URL}
@@ -75,11 +81,13 @@ export class NetGuard {
     if (this.allowedHosts.length && !this.allowedHosts.some((h) => host === h || host.endsWith(`.${h}`))) {
       throw new NetGuardError('HOST_NOT_ALLOWED', `host "${host}" is not in TARGET_ALLOWED_HOSTS`);
     }
+    if (NetGuard.isMetadataAddress(host)) throw NetGuard.#metadataError(host, host);
     return url;
   }
 
   /**
-   * Validate a URL and resolve it to a single address, public unless `allowPrivate`.
+   * Validate a URL and resolve it to a single address, public unless `allowPrivate`, and link-local or
+   * metadata in no case.
    *
    * `signal` bounds the lookup: the resolver call races it, so a resolver that never answers cannot
    * hold the caller past its deadline. When the signal aborts first the result is a `NetGuardError`
@@ -110,6 +118,8 @@ export class NetGuard {
       if (signal?.aborted) throw NetGuard.#abortError(signal, host);
     }
     if (!addresses.length) throw new NetGuardError('DNS_FAILED', `"${host}" has no addresses`);
+    const metadata = addresses.find((a) => NetGuard.isMetadataAddress(a.address));
+    if (metadata) throw NetGuard.#metadataError(host, metadata.address);
     const bad = this.allowPrivate ? undefined : addresses.find((a) => !this.isPublic(a.address));
     if (bad) throw new NetGuardError('PRIVATE_ADDRESS', `host "${host}" resolves to non-public address ${bad.address}`);
 
@@ -136,6 +146,51 @@ export class NetGuard {
     const reason = /** @type {{ name?: unknown }|undefined} */ (signal.reason);
     if (reason?.name === 'TimeoutError') return new NetGuardError('TIMEOUT', `deadline passed while ${what}`, { retryable: true, statusCode: 504 });
     return new NetGuardError('ABORTED', `caller aborted while ${what}`, { retryable: false, statusCode: 499 });
+  }
+
+  /** @param {string} host @param {string} address */
+  static #metadataError(host, address) {
+    return new NetGuardError('PRIVATE_ADDRESS', `host "${host}" is or resolves to the link-local or metadata address ${address}, which is never contacted`);
+  }
+
+  /**
+   * Metadata and instance-credential endpoints outside the link-local ranges: AWS IMDS and the EKS pod identity agent over IPv6, Google Cloud over IPv6,
+   * Alibaba Cloud, Oracle Cloud Classic, and Azure's WireServer (a public address that only answers
+   * inside a virtual machine, with its configuration and certificates).
+   */
+  static #METADATA_V6 = new Set(['fd00:ec2::254', 'fd00:ec2::23', 'fd20:ce::254'].map((a) => String(NetGuard.parseIPv6(a))));
+  static #METADATA_V4 = new Set(['100.100.100.200', '192.0.0.192', '168.63.129.16']);
+
+  /**
+   * Whether an address is link-local (169.254.0.0/16, fe80::/10) or a well-known cloud metadata
+   * endpoint, in any notation, including an IPv4 address carried inside an IPv6 one. False for a
+   * host name.
+   * @param {string} ip
+   * @returns {boolean}
+   */
+  static isMetadataAddress(ip) {
+    if (isIPv4(ip)) return ip.startsWith('169.254.') || NetGuard.#METADATA_V4.has(ip);
+    if (!isIPv6(ip)) return false;
+    const g = NetGuard.parseIPv6(ip);
+    if (g === null || (g[0] & 0xffc0) === 0xfe80 || NetGuard.#METADATA_V6.has(String(g))) return true;
+    const v4 = NetGuard.#embeddedV4(g);
+    return v4 !== null && NetGuard.isMetadataAddress(v4.join('.'));
+  }
+
+  /**
+   * The IPv4 address an IPv6 one stands for: mapped (::ffff:0:0/96), translated (::ffff:0:0:0/96),
+   * compatible (::/96), NAT64 (64:ff9b::/96 and the local-use 64:ff9b:1::/48) and 6to4 (2002::/16).
+   * @param {number[]} g Eight 16-bit groups.
+   * @returns {number[]|null} Four octets.
+   */
+  static #embeddedV4(g) {
+    const zero = (/** @type {number} */ from, /** @type {number} */ to) => g.slice(from, to).every((x) => x === 0);
+    const octets = (/** @type {number} */ hi, /** @type {number} */ lo) => [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
+    if (g[0] === 0x2002) return octets(g[1], g[2]);
+    const carried = (zero(0, 5) && (g[5] === 0xffff || g[5] === 0))
+      || (zero(0, 4) && g[4] === 0xffff && g[5] === 0)
+      || (g[0] === 0x64 && g[1] === 0xff9b && (zero(2, 6) || g[2] === 1));
+    return carried ? octets(g[6], g[7]) : null;
   }
 
   /**
@@ -214,6 +269,7 @@ export class NetGuard {
     const embeddedV4 = (/** @type {number} */ hi, /** @type {number} */ lo) => NetGuard.#isPrivateV4([hi >> 8, hi & 0xff, lo >> 8, lo & 0xff]);
     if (zeroPrefix(7) && (g[7] === 0 || g[7] === 1)) return true;                 // :: and ::1
     if (zeroPrefix(5) && g[5] === 0xffff) return embeddedV4(g[6], g[7]);           // ::ffff:a.b.c.d mapped
+    if (zeroPrefix(4) && g[4] === 0xffff && g[5] === 0) return embeddedV4(g[6], g[7]); // ::ffff:0:a.b.c.d translated
     if (zeroPrefix(6)) return true;                                                // ::a.b.c.d compatible (deprecated)
     if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return embeddedV4(g[6], g[7]); // 64:ff9b::/96 NAT64
     if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) return true;               // 64:ff9b:1::/48 local NAT64

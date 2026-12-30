@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import { NetGuard } from './net-guard.js';
 
 /** @typedef {import('./net-guard.js').VettedTarget} VettedTarget */
 
@@ -58,6 +59,12 @@ export class HttpCaller {
     const client = target.url.protocol === 'https:' ? https : http;
     const cancelled = () => new CallError(`${label} call cancelled`, { retryable: false, code: 'CANCELLED' });
     if (signal?.aborted) return Promise.reject(cancelled());
+    // Checked for every connection, whoever vetted the target and however long ago. A literal address in
+    // the URL is dialled without the pinned lookup, so it is checked as well.
+    const dialled = [target.address, target.url.hostname.replace(/^\[|\]$/g, '')];
+    if (dialled.some((a) => NetGuard.isMetadataAddress(a))) {
+      return Promise.reject(new CallError(`${label} is a link-local or metadata address and is never contacted`, { retryable: false, code: 'PRIVATE_ADDRESS' }));
+    }
     return new Promise((resolve, reject) => {
       let settled = false;
       /** @type {NodeJS.Timeout|undefined} */

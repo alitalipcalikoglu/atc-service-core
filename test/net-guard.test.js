@@ -70,3 +70,31 @@ test('isPublicAddress: RFC1918/loopback/link-local are private; a normal public 
   assert.equal(NetGuard.isPublicAddress('fc00::1'), false, 'unique local');
   assert.equal(NetGuard.isPublicAddress('2001:4860:4860::8888'), true, 'a real public v6 address');
 });
+
+const METADATA = [
+  '169.254.169.254', '169.254.170.2', '169.254.10.1', '100.100.100.200', '192.0.0.192', '168.63.129.16',
+  'fe80::1', 'febf::1', 'fe80::1%en0', 'fd00:ec2::254', 'FD00:0EC2:0:0:0:0:0:254', 'fd00:ec2::23', 'fd20:ce::254',
+  '::ffff:169.254.169.254', '::ffff:a9fe:a9fe', '::ffff:0:169.254.169.254', '::169.254.169.254', '::ffff:100.100.100.200',
+  '64:ff9b::a9fe:a9fe', '64:ff9b:1::a9fe:a9fe', '2002:a9fe:a9fe::1',
+];
+
+test('link-local and metadata addresses are refused even for an allowlisted host with private targets allowed', async () => {
+  const dns = (/** @type {string[]} */ ...ips) => /** @type {any} */ (async () => ips.map((address) => ({ address, family: address.includes(':') ? 6 : 4 })));
+  const refused = (/** @type {any} */ e) => e instanceof NetGuardError && e.code === 'PRIVATE_ADDRESS' && e.retryable === false && e.statusCode === 422;
+  const open = { allowHttp: true, allowPrivate: true, allowedHosts: ['workers.internal'] };
+  for (const ip of METADATA) {
+    assert.equal(NetGuard.isMetadataAddress(ip), true, ip);
+    await assert.rejects(new NetGuard({ ...open, lookup: dns(ip) }).resolve('http://workers.internal/x'), refused, ip);
+    await assert.rejects(new NetGuard({ ...open, lookup: dns('10.0.0.5', ip) }).resolve('http://workers.internal/x'), refused, `${ip} as a second answer`);
+    if (ip.includes('%')) continue; // a zone cannot be written in a URL
+    const host = ip.includes(':') ? `[${ip}]` : ip;
+    const listed = new NetGuard({ ...open, allowedHosts: [] });
+    assert.throws(() => listed.check(`http://${host}/latest/meta-data`), refused, `${ip} when a target is saved`);
+  }
+  assert.throws(() => new NetGuard({ ...open, allowedHosts: ['169.254.169.254'] }).check('http://2852039166/'), refused, 'listed by address and written as a number');
+  for (const ip of ['10.0.0.5', '127.0.0.1', '::1', 'fd12::1', '100.64.0.1', '192.168.1.1', '::ffff:10.0.0.5']) {
+    assert.equal((await new NetGuard({ ...open, lookup: dns(ip) }).resolve('http://workers.internal/x')).address, ip, 'other private addresses stay reachable');
+  }
+  assert.equal(NetGuard.isMetadataAddress('workers.internal'), false);
+  assert.equal(NetGuard.isPublicAddress('::ffff:0:10.0.0.1'), false, 'an IPv4-translated private address is private');
+});

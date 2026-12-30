@@ -135,3 +135,11 @@ test('send: maxResponse raises the kept body size for callers that parse the ans
   const long = await HttpCaller.send(target(port), 'GET', {}, '', 2_000, 'target', { maxResponse: 8_192 });
   assert.equal(long.response, big);
 });
+
+test('send: never connects to a link-local or metadata address, whoever vetted the target', async () => {
+  const refused = (/** @type {CallError} */ err) => err instanceof CallError && err.code === 'PRIVATE_ADDRESS' && err.retryable === false;
+  const url = new URL('http://workers.internal/');
+  await assert.rejects(HttpCaller.send({ url, address: '169.254.169.254', family: 4 }, 'GET', {}, '', 300), refused);
+  await assert.rejects(HttpCaller.send({ url, address: '::ffff:169.254.169.254', family: 6 }, 'GET', {}, '', 300), refused);
+  await assert.rejects(HttpCaller.send({ url: new URL('http://[fd00:ec2::254]/'), address: '127.0.0.1', family: 4 }, 'GET', {}, '', 300), refused, 'a literal host is dialled without the pinned lookup');
+});

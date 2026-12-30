@@ -16,6 +16,8 @@
     "./db": "./src/db.js",
     "./audit": "./src/audit-client.js",
     "./auth": "./src/api-key-auth.js",
+    "./actor": "./src/actor.js",
+    "./proxy-chain": "./src/proxy-chain.js",
     "./http": "./src/http.js",
     "./lifecycle": "./src/lifecycle.js",
     "./log": "./src/console-logger.js",

@@ -1,3 +1,5 @@
+import { ProxyChain } from './proxy-chain.js';
+
 /**
  * Shared configuration primitives: a typed reader over `process.env`, the `ConfigError` every
  * service exits the process on, and the two env-var shapes duplicated across every service —
@@ -247,4 +249,34 @@ export function parseTarget(r) {
   const allowedHosts = r.list('TARGET_ALLOWED_HOSTS').map((h) => h.toLowerCase());
   if (allowPrivate && allowedHosts.length === 0) throw new ConfigError('TARGET_ALLOWED_HOSTS is required when TARGET_ALLOW_PRIVATE is true');
   return { allowHttp: r.boolean('TARGET_ALLOW_HTTP', false), allowPrivate, allowedHosts };
+}
+
+/**
+ * `TRUST_PROXY_HOPS`: how many reverse proxies stand in front of this service (0 = none, the
+ * default), the one switch every service of the platform uses to find the client address (see
+ * `ProxyChain`). The boolean `TRUST_PROXY` it replaced believed whatever the client wrote, so a value
+ * left behind stops the start instead of being ignored.
+ * @param {EnvReader} r
+ */
+export function parseTrustProxyHops(r) {
+  if (r.optional('TRUST_PROXY') !== '') throw new ConfigError('TRUST_PROXY is no longer supported: remove it and set TRUST_PROXY_HOPS to the number of reverse proxies in front of this service (0 = none)');
+  return r.integer('TRUST_PROXY_HOPS', 0, { min: 0, max: ProxyChain.MAX_HOPS });
+}
+
+/**
+ * `ACTOR_KEYS` + `ACTOR_SIGNING_KEY`: the API keys that act for people (the admin console) and the
+ * secret (at least 32 characters) their `X-Actor` is signed with; both or neither. See `Actor`.
+ * @param {EnvReader} r
+ * @param {readonly { id: string, secret: string }[]} apiKeys  The service's parsed keys; `ACTOR_KEYS` may name only these.
+ * @returns {{ keys: string[], signingKey: string|null }}
+ */
+export function parseActors(r, apiKeys) {
+  const keys = r.list('ACTOR_KEYS');
+  const signingKey = r.optional('ACTOR_SIGNING_KEY');
+  if (Boolean(keys.length) !== Boolean(signingKey)) throw new ConfigError('ACTOR_KEYS and ACTOR_SIGNING_KEY must be set together: a named person is only trusted when the signature verifies');
+  for (const id of keys) if (!apiKeys.some((k) => k.id === id)) throw new ConfigError(`ACTOR_KEYS names "${id}", which is not a key id in the API keys`);
+  if (signingKey && signingKey.length < 32) throw new ConfigError('ACTOR_SIGNING_KEY must be at least 32 characters');
+  // Signing exists because the API key alone must not be able to name anyone.
+  if (signingKey && apiKeys.some((k) => k.secret === signingKey)) throw new ConfigError('ACTOR_SIGNING_KEY must differ from every API key secret');
+  return { keys, signingKey: signingKey || null };
 }

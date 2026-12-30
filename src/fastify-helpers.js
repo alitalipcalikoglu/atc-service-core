@@ -5,12 +5,13 @@
  * here as deliberately NOT centralized, now is — see `requestOptions` below. What changed: every
  * one of the 11 adopting services turned out to already share the exact same
  * `requestIdHeader`/`genReqId` behavior (confirmed by re-reading all 11 before touching anything,
- * not assumed), so centralizing it is a real dedup, not a forced one; `trustProxy`, `bodyLimit`,
- * `ajv` and `https` stay per-service, unchanged, for the same reason they always did.
+ * not assumed), so centralizing it is a real dedup, not a forced one; `bodyLimit`, `ajv` and
+ * `https` stay per-service, unchanged, for the same reason they always did.
  */
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { LogStream } from './log-stream.js';
+import { ProxyChain } from './proxy-chain.js';
 import { RequestContext } from './request-context.js';
 import { TraceContext } from './trace-context.js';
 
@@ -38,30 +39,37 @@ export function readServiceVersion(importMetaUrl) {
 }
 
 /**
- * The exact `requestIdHeader`/`genReqId`/`logger`/`loggerInstance` block every backend Fastify
- * consumer built by hand. The inbound `x-request-id` is used when it is 1 to
+ * The `requestIdHeader`/`genReqId`/`logger`/`loggerInstance`/`trustProxy` block of every backend
+ * Fastify consumer. The inbound `x-request-id` is used when it is 1 to
  * {@link MAX_REQUEST_ID} characters long (no trust gating, no response echo); a longer one is
  * replaced by a fresh `randomUUID()`, because the id ends up in logs, outbound headers and audit
  * events, and the audit service refuses a longer one: a caller must not be able to keep its own
  * request out of the audit trail with an over-long header. Spread into the
- * `Fastify({...})` constructor call alongside whatever stays per-service (`trustProxy`,
- * `bodyLimit`, `ajv`, `https`).
+ * `Fastify({...})` constructor call alongside whatever stays per-service (`bodyLimit`, `ajv`,
+ * `https`); a service sets no `trustProxy` of its own.
+ *
+ * `trustProxyHops` decides `request.ip`, `ips`, `host` and `protocol` by the rules of
+ * {@link ProxyChain}. The request id is generated before anything else looks at a request, so that is
+ * where its forwarding headers are cut down to the trusted part.
  * @param {object} o
+ * @param {number} o.trustProxyHops `config.trustProxyHops` (`parseTrustProxyHops`), 0 = no proxy.
  * @param {import('fastify').FastifyBaseLogger|null} [o.logger] `this.logger`, when the caller
  *   already has one (worker role sharing a `ConsoleLogger`); omit/null to build one from `logLevel`.
  * @param {string} [o.logLevel]
  * @param {string[]} [o.extraRedact] Additional `redact` paths beyond the universal
  *   `req.headers.authorization` — e.g. auth's own `req.headers["x-access-token"]`.
- * @returns {{ loggerInstance: import('fastify').FastifyBaseLogger|undefined, logger: object|undefined, requestIdHeader: false, genReqId: (req: import('node:http').IncomingMessage) => string }}
+ * @returns {{ loggerInstance: import('fastify').FastifyBaseLogger|undefined, logger: object|undefined, trustProxy: false|((address: string, hop: number) => boolean), requestIdHeader: false, genReqId: (req: import('node:http').IncomingMessage) => string }}
  */
-export function requestOptions({ logger = null, logLevel = 'info', extraRedact = [] } = {}) {
+export function requestOptions({ trustProxyHops, logger = null, logLevel = 'info', extraRedact = [] }) {
   return {
+    trustProxy: ProxyChain.trustProxy(trustProxyHops),
     loggerInstance: logger ?? undefined,
     // Bounded standard output: a log reader that falls behind costs dropped lines, never unbounded memory (see LogStream).
     logger: logger ? undefined : { level: logLevel, redact: ['req.headers.authorization', ...extraRedact], stream: LogStream.stdout() },
     // Read here rather than through Fastify's own `requestIdHeader`, which takes the header as it comes.
     requestIdHeader: false,
     genReqId: (req) => {
+      ProxyChain.normalize(req.headers, trustProxyHops);
       const id = req.headers['x-request-id'];
       return typeof id === 'string' && id.length > 0 && id.length <= MAX_REQUEST_ID ? id : randomUUID();
     },
@@ -76,11 +84,11 @@ export function requestOptions({ logger = null, logLevel = 'info', extraRedact =
  * this unit of work" callback to wrap, only a continuation — the same approach console's own
  * pre-Phase-5 context already used and proved out.
  *
- * `trustProxy` gates whether an inbound `traceparent` is even looked at, reusing the exact trust
- * declaration every one of these services already makes for `X-Forwarded-For` (the same
- * `config.trustProxy` passed to `Fastify({trustProxy: ...})` itself) — not a new trust boundary,
- * and not a cryptographic one: an operator who sets `TRUST_PROXY=true` is already declaring "the
- * immediate hop in front of this process is my own trusted reverse proxy/gateway", which is
+ * `trustProxyHops` above 0 gates whether an inbound `traceparent` is even looked at, reusing the
+ * trust declaration every one of these services already makes for `X-Forwarded-For` (the same value
+ * passed to `requestOptions`) — not a new trust boundary, and not a cryptographic one: an operator
+ * who sets `TRUST_PROXY_HOPS` to 1 or more is already declaring "the immediate hop in front of this
+ * process is my own trusted reverse proxy/gateway", which is
  * exactly the condition under which trusting that same hop's `traceparent` is sound. **This value
  * is never consulted for an authentication, authorization, rate-limit or tenant decision** —
  * request-id trust and API-key auth are both completely unaffected by this function.
@@ -95,11 +103,12 @@ export function requestOptions({ logger = null, logLevel = 'info', extraRedact =
  * first), so every log line for this request, including the automatic ones, carries
  * `traceId`/`spanId` with zero per-call-site changes anywhere.
  * @param {import('fastify').FastifyInstance} app
- * @param {{ trustProxy: boolean }} o
+ * @param {{ trustProxyHops: number }} o
  */
-export function registerRequestContext(app, { trustProxy }) {
+export function registerRequestContext(app, { trustProxyHops }) {
+  ProxyChain.assertHops(trustProxyHops);
   app.setChildLoggerFactory(function (logger, bindings, opts, rawReq) {
-    const trace = TraceContext.forRequest(rawReq.headers.traceparent, trustProxy);
+    const trace = TraceContext.forRequest(rawReq.headers.traceparent, trustProxyHops > 0);
     RequestContext.enterWith(new RequestContext({ requestId: String(bindings.reqId ?? ''), trace }));
     return logger.child({ ...bindings, traceId: trace.traceId, spanId: trace.spanId }, opts);
   });

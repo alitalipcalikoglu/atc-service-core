@@ -87,11 +87,11 @@ test('LogStream: flushSync writes the rest on exit but gives up after exitFlushM
 });
 
 test('requestOptions: the Fastify logger writes to the bounded process-wide LogStream', () => {
-  const opts = /** @type {any} */ (requestOptions());
+  const opts = /** @type {any} */ (requestOptions({ trustProxyHops: 0 }));
   assert.equal(opts.logger.stream, LogStream.stdout());
   assert.ok(opts.logger.stream instanceof LogStream);
   assert.equal(opts.logger.stream.maxBufferBytes, LogStream.DEFAULT_MAX_BUFFER_BYTES);
-  assert.equal(requestOptions({ logger: /** @type {any} */ ({ info() {} }) }).logger, undefined, 'a caller-supplied logger is kept as it is');
+  assert.equal(requestOptions({ trustProxyHops: 0, logger: /** @type {any} */ ({ info() {} }) }).logger, undefined, 'a caller-supplied logger is kept as it is');
 });
 
 test('LogStream: a long backlog is written in pieces of at most WRITE_BYTES, never re-copied whole', async () => {
