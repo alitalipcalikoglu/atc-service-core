@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Cursor, Page } from './pagination.js';
 
 /** @typedef {import('./db.js').Database} Database */
@@ -6,6 +7,7 @@ import { Cursor, Page } from './pagination.js';
 /**
  * @typedef {object} OutboxRow
  * @property {number} seq
+ * @property {string} event_id    Random; names the event at atc-webhook-out.
  * @property {string} type
  * @property {string} data        JSON text of the event body.
  * @property {number} created_at
@@ -20,14 +22,15 @@ import { Cursor, Page } from './pagination.js';
 /**
  * Durable events for atc-webhook-out. The service writes a row in the transaction of the change it
  * reports, so a crash between the two can neither lose nor invent an event. {@link start} delivers the
- * rows later, oldest first, at least once: the idempotency key is `<source>:<seq>`, the same on every
- * attempt.
+ * rows later, oldest first, at least once: the idempotency key is `<source>:<event_id>`, the same on
+ * every attempt. The id is random and not the `seq`: after a restore of this database alone the
+ * sequence continues at a value it had before, and a new event would pass for one already delivered.
  *
  * The table is the service's own, created by its migrations:
  *
  * ```sql
  * CREATE TABLE outbox (
- *   seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, data TEXT NOT NULL,
+ *   seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL,
  *   created_at INTEGER NOT NULL, next_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
  *   sent_at INTEGER, last_error TEXT, dead_at INTEGER  -- and `subject TEXT` with `bySubject`
  * );
@@ -75,7 +78,7 @@ export class Outbox {
       ? 'AND (subject IS NULL OR NOT EXISTS (SELECT 1 FROM outbox AS e WHERE e.subject = o.subject AND e.seq < o.seq AND e.sent_at IS NULL AND e.dead_at IS NULL AND e.next_at > :now))'
       : '';
     this.stmt = {
-      insert: db.prepare(bySubject ? 'INSERT INTO outbox (type, data, created_at, next_at, subject) VALUES (?, ?, ?, ?, ?)' : 'INSERT INTO outbox (type, data, created_at, next_at) VALUES (?, ?, ?, ?)'),
+      insert: db.prepare(bySubject ? 'INSERT INTO outbox (event_id, type, data, created_at, next_at, subject) VALUES (?, ?, ?, ?, ?, ?)' : 'INSERT INTO outbox (event_id, type, data, created_at, next_at) VALUES (?, ?, ?, ?, ?)'),
       due: db.prepare(`SELECT * FROM outbox AS o WHERE sent_at IS NULL AND dead_at IS NULL AND next_at <= :now ${inOrder} ORDER BY seq LIMIT :limit`),
       sent: db.prepare('UPDATE outbox SET sent_at = ?, attempts = attempts + 1, last_error = NULL WHERE seq = ?'),
       failed: db.prepare('UPDATE outbox SET attempts = attempts + 1, next_at = ?, last_error = ?, dead_at = ? WHERE seq = ?'),
@@ -94,7 +97,7 @@ export class Outbox {
    */
   add(type, data, { now = this.now(), subject = null } = {}) {
     if (!this.enabled) return;
-    this.stmt.insert.run(type, JSON.stringify(data), now, now, ...(this.bySubject ? [subject] : []));
+    this.stmt.insert.run(randomUUID(), type, JSON.stringify(data), now, now, ...(this.bySubject ? [subject] : []));
   }
 
   /** Events to deliver now, oldest first. @param {number} [now] @param {number} [limit] @returns {OutboxRow[]} */
@@ -144,7 +147,7 @@ export class Outbox {
     for (const e of this.due()) {
       if (this.#stopping) break;
       try {
-        await client.send({ key: `${this.source}:${e.seq}`, type: e.type, data: JSON.parse(e.data) });
+        await client.send({ key: `${this.source}:${e.event_id}`, type: e.type, data: JSON.parse(e.data) });
       } catch (err) {
         this.#failed(e, err instanceof Error ? err.message : String(err));
         break;

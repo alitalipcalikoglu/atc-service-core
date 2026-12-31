@@ -4,7 +4,7 @@ import { Database } from '../src/db.js';
 import { CursorError } from '../src/pagination.js';
 import { Outbox } from '../src/outbox.js';
 
-const TABLE = `CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL,
+const TABLE = `CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL,
   next_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, last_error TEXT, dead_at INTEGER)`;
 class Db extends Database { static MIGRATIONS = [TABLE]; }
 class SubjectDb extends Database { static MIGRATIONS = [TABLE, 'ALTER TABLE outbox ADD COLUMN subject TEXT']; }
@@ -26,7 +26,8 @@ test('outbox: oldest first with a stable key; a failure ends the pass, backs off
   outbox.add('file.created', { id: 'a' });
   outbox.add('file.deleted', { id: 'a' });
   assert.equal(await outbox.publishDue(client), 2);
-  assert.deepEqual(sent, [{ key: 'atc-x:1', type: 'file.created', data: { id: 'a' } }, { key: 'atc-x:2', type: 'file.deleted', data: { id: 'a' } }]);
+  assert.deepEqual(sent.map(({ type, data }) => ({ type, data })), [{ type: 'file.created', data: { id: 'a' } }, { type: 'file.deleted', data: { id: 'a' } }]);
+  for (const e of sent) assert.match(e.key, /^atc-x:[0-9a-f-]{36}$/);
   assert.deepEqual(outbox.stats(), { pending: 0, dead: 0 });
 
   state.refuse = () => true;
@@ -73,10 +74,11 @@ test('outbox: dead events are listed newest first in pages, requeued by seq or a
   assert.deepEqual([rest.items.map((e) => e.seq), rest.nextCursor], [[1], null]);
   assert.throws(() => outbox.listDead({ limit: 2, cursor: 'nope' }), CursorError);
 
+  const keyOf = Object.fromEntries([...page.items, ...rest.items, ...outbox.due()].map((e) => [e.seq, `atc-x:${e.event_id}`]));
   assert.equal(outbox.requeueDead({ seqs: [2, 4, 999] }), 1, 'only dead ones');
   state.refuse = () => false;
   assert.equal(await outbox.publishDue(client), 2);
-  assert.deepEqual(sent.map((e) => e.key), ['atc-x:2', 'atc-x:4']);
+  assert.deepEqual(sent.map((e) => e.key), [keyOf[2], keyOf[4]]);
   assert.deepEqual([outbox.requeueDead({ all: true }), outbox.requeueDead({ all: true })], [2, 0]);
   assert.deepEqual(outbox.due().map((e) => [e.attempts, e.dead_at]), [[0, null], [0, null]], 'a full new set of attempts');
   state.refuse = () => true;
@@ -103,7 +105,7 @@ test('outbox: an event whose delivery could not be recorded goes out again with 
   assert.deepEqual(outbox.stats(), { pending: 1, dead: 0 });
   db.raw.exec('DROP TRIGGER locked');
   await outbox.publishDue(client);
-  assert.deepEqual([sent.map((e) => e.key), outbox.stats().pending], [['atc-x:1', 'atc-x:1'], 0]);
+  assert.deepEqual([sent.length, sent[0].key === sent[1].key, outbox.stats().pending], [2, true, 0]);
 });
 
 test('outbox: start delivers at once and then on the interval, one pass at a time; stop waits for the one event on its way', async () => {
@@ -130,4 +132,15 @@ test('outbox: start delivers at once and then on the interval, one pass at a tim
   await new Promise((r) => setTimeout(r, 40));
   assert.deepEqual(sent, ['b', 'c', 'd']);
   await outbox.stop();
+});
+
+test('outbox: a restored database that hands out the same seq again does not repeat a key', async () => {
+  const before = setup();
+  before.outbox.add('payment.created', { id: 'p1' });
+  await before.outbox.publishDue(before.client);
+  const restored = setup(); // the backup was taken before the first event
+  restored.outbox.add('payment.succeeded', { id: 'p2' });
+  assert.equal(restored.outbox.due()[0].seq, 1, 'the sequence starts over');
+  await restored.outbox.publishDue(restored.client);
+  assert.notEqual(restored.sent[0].key, before.sent[0].key);
 });
