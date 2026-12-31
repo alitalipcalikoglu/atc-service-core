@@ -178,7 +178,7 @@ Two ways to hand an event to atc-webhook-out. Both send `POST /v1/events` with a
 | written | `publish(type, data)`, never throws, never waits | `add(type, data)` in the transaction of the change it reports |
 | a crash | loses what waits | loses nothing |
 | retries | 3, from 0.5 s | up to `maxAttempts` (20), `1 s × 2^n` up to 10 min, then dead: listed, requeued or pruned |
-| key | `<source>:<uuid>` | `<source>:<seq>` |
+| key | `<source>:<uuid>` | `<source>:<event_id>`, a UUID stored with the row, so a restored database never repeats a key |
 | shutdown | `close()` sends what waits, 5 s at most; the rest is counted as dropped and logged | `stop()` waits for the one event on its way; the rest is sent after the next start |
 | use it for | alerts and notices that the next occurrence repeats | events a subscriber must not miss |
 
@@ -192,7 +192,7 @@ Every service shuts down in the same order, under `Lifecycle.install({ forceExit
 
 1. `app.close()`: stop accepting requests and finish the in-flight ones.
 2. Stop the service's own background work: workers release their leases or finish the current item, timers and pollers stop, outbound deliveries in progress complete or are abandoned to a retry.
-3. `audit.drain({ timeoutMs: AUDIT_DRAIN_MS })`: keep sending the audit trail with the normal backoff until nothing is pending, the target refuses this service (waiting cannot fix a wrong key) or the budget is spent, then `audit.close()`: one request per batch still pending, no backoff. Events that still fail are lost in buffered mode and stay in the outbox table otherwise.
+3. `audit.drain({ timeoutMs: AUDIT_DRAIN_MS })`: keep sending the audit trail with the normal backoff until nothing is pending, the target refuses this service (waiting cannot fix a wrong key) or the budget is spent (once the backoff no longer fits, one try every 500 ms), then `audit.close()`: one request per batch still pending, no backoff. Events that still fail are lost in buffered mode and stay in the outbox table otherwise.
 4. `db.close()` (idempotent) and whatever else holds a file or socket.
 
 `forceExitMs` is derived, not guessed: the longest in-flight operation the service allows (its request timeout, a worker's per-item timeout, an upload's deadline) plus the audit drain budget plus a margin for the close calls; the Lifecycle force-exit fires after that and exits 1. PM2's `kill_timeout` in `ecosystem.config.cjs` must be larger than `forceExitMs` (the ecosystem file comment states the derivation), and a Dockerfile's `STOPSIGNAL`/stop grace period follows the same number, or the supervisor kills the process before the steps finish and the trail of the last seconds is lost. An unhandled rejection runs the same steps and exits 1; an uncaught exception exits 1 at once.
@@ -207,7 +207,7 @@ One rejected event must not cost the events around it, and a wrong key must not 
 | 401, 403, 404, any redirect (never followed), a 400 or 422 without the platform's `{ error: { code } }` body | the target is misconfigured or the key was rotated: **every event is kept**; the timer pauses 5 s, doubling to 5 min; each try logs an error; `client.refusal` = `{ status, since, attempts, retryAt }` until a batch is accepted |
 | 400, 422 from the audit service, 413 | some event is bad: the batch is halved until it stands alone, so the others are delivered. A lone event is sent once more without what was refused — `TIMESTAMP_INVALID` (older than atc-audit's `AT_SKEW_PAST_MS`): without `at`, the time kept as `meta.occurredAt`; otherwise without its `meta` (`meta.metaRefused` says why). Refused again, it is dropped with an error line naming its id and action |
 
-Before sending, fields are cut to the lengths atc-audit accepts (`AuditClient.clamp`, `AuditClient.LIMITS`); an actor or target id over 128 characters keeps its start plus a hash of the whole. `clamp` accepts any field value: one without a string form is left out, a `meta` that cannot be serialized becomes `{ metaRefused: 'NOT_SERIALIZABLE' }`, and an event that cannot be read at all is dropped alone (logged, counted), so a malformed event never holds up the ones behind it. The in-memory buffer holds 5 000 events; past that the oldest is dropped and counted. An outbox has no such limit here: its owner bounds it.
+Before sending, fields are cut to the lengths atc-audit accepts (`AuditClient.clamp`, `AuditClient.LIMITS`); an actor or target id over 128 characters keeps its start plus a hash of the whole, and a NUL or half a surrogate pair becomes U+FFFD (atc-audit refuses both). `clamp` accepts any field value: one without a string form is left out, a `meta` that cannot be serialized becomes `{ metaRefused: 'NOT_SERIALIZABLE' }`, and an event that cannot be read at all is dropped alone (logged, counted), so a malformed event never holds up the ones behind it. The in-memory buffer holds 5 000 events; past that the oldest is dropped and counted. An outbox has no such limit here: its owner bounds it.
 
 `AuditMetrics.lines(audit)` turns this into metrics: `audit_forward_enabled`, `audit_forward_events_total{result="recorded|sent|dropped|failed"}`, `audit_forward_pending` and `audit_forward_refused_status` (the HTTP status of the current refusal, 0 when there is none). Alert on `dropped` rising and on `refused_status` above 0. A service that wraps the client passes `refusal` on.
 

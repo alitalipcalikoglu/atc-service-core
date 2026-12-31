@@ -448,3 +448,19 @@ test('AuditClient: an event that cannot be read is dropped alone, counted and lo
   await c.flush();
   assert.deepEqual([s.stored.map((e) => e.action), c.buffer.length, c.stats.dropped, c.stats.sent, errors.length], [['x.good'], 0, 2, 1, 2]);
 });
+
+test('AuditClient.clamp: a NUL and half a surrogate pair never reach the audit service, wherever they are', () => {
+  const bad = 'a\0b\ud800c';
+  const e = AuditClient.clamp({ action: 'x.y', actor: { type: 'user', id: bad, name: bad }, target: { type: 'flag', id: `${bad}${'x'.repeat(200)}`, name: bad }, userAgent: bad, requestId: bad });
+  assert.deepEqual([e.actor?.id, e.actor?.name, e.target?.name, e.userAgent, e.requestId], Array(5).fill('a\uFFFDb\uFFFDc'));
+  assert.match(String(e.target?.id), /^a\uFFFDb\uFFFDcx+~[0-9a-f]{16}$/);
+});
+
+test('AuditClient.drain: a failing audit service is asked a few times in the last second, not in a loop', async () => {
+  let requests = 0;
+  const fetch = /** @type {any} */ (async () => { requests += 1; return new Response('', { status: 503 }); });
+  const client = new AuditClient({ target: { url: 'http://a.test', apiKey: 'k'.repeat(32) }, logger: nullLogger(), fetch });
+  client.record({ action: 'x.y' });
+  assert.deepEqual(await client.drain({ timeoutMs: 700 }), { pending: 1, timedOut: true });
+  assert.ok(requests <= 4, `${requests} requests`);
+});
